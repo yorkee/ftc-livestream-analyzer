@@ -406,6 +406,7 @@ def stabilize_team_numbers(rows: list[dict], schedule: list[dict] | None = None,
                 conflicts = sum(k in individual and individual[k]!=v for k,v in (official or {}).items())
                 resolved = official.copy() if official and official_agreements >= 2 and not conflicts else individual
                 source = "first_schedule_verified" if official and resolved == official and official_agreements >= 2 and not conflicts else "single_frame_ocr"
+            resolved = {k: v for k, v in resolved.items() if v is not None}
             row["team_slots_voted"] = {slot: (voted if enable_voting else individual).get(slot) for slot in SLOTS}
             row["team_slots"] = {slot: resolved.get(slot) for slot in SLOTS}
             row["red_team_numbers"] = [resolved[slot] for slot in ("red1", "red2") if slot in resolved]
