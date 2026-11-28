@@ -284,7 +284,11 @@ with manual_tab:
                 else:
                     slots, raw, confidence = read_team_slots(image)
                     preview = image.copy()
-                    for label, (x,y,w,h) in boxes.items():
+                    st.caption(f"Detection method: {boxes.get('detection_method', 'standard')}")
+                    for label in ('clock', *SLOTS):
+                        if label not in boxes:
+                            continue
+                        x, y, w, h = boxes[label]
                         cv2.rectangle(preview,(x,y),(x+w,y+h),(0,255,0),2)
                         cv2.putText(preview,label,(x,y+12),cv2.FONT_HERSHEY_SIMPLEX,.4,(0,128,0),1)
                     st.image(cv2.cvtColor(preview,cv2.COLOR_BGR2RGB))
