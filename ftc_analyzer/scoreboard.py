@@ -13,7 +13,7 @@ from pytesseract import Output
 
 import logging
 
-OCR_VERSION = "4"
+OCR_VERSION = "5"
 def safe_ocr(fn, image, errors, operation, **kwargs):
     """Recover from native OCR failures without losing other observations."""
     try:
@@ -244,8 +244,28 @@ def live_boxes(frame):
                         bl = (right[:,:,0]>85)&(right[:,:,0]<135)&(right[:,:,1]>90)
                         if r.mean()>.35 and bl.mean()>.35:
                             return out
-    # Clock-relative fallback for fragmented team-cell contours.
+    # Recover full clock height from the adjacent colored score panels.
+    # White contours can be split by the timer digits or gamepad icon.
+    full_clocks = []
     for x,y,a,b in clocks:
+        strips = (red_mask[:,max(0,x-a):x], blue_mask[:,x+a:min(w,x+2*a)])
+        if any(strip.shape[1] == 0 for strip in strips):
+            continue
+        active = (strips[0].mean(axis=1)>.45) & (strips[1].mean(axis=1)>.45)
+        active[int(h*.36):int(h*.64)] = False
+        # Bridge small interruptions caused by white score digits.
+        active = cv2.morphologyEx(active.astype(np.uint8).reshape(-1,1),
+            cv2.MORPH_CLOSE, np.ones((max(3,round(h*.018)),1),np.uint8)).ravel()
+        edges = np.flatnonzero(np.diff(np.r_[0,active,0]))
+        for t,e in zip(edges[::2],edges[1::2]):
+            if (.10*h <= e-t <= .24*h and .70*a <= e-t <= 1.25*a
+                    and max(0,min(e,y+b)-max(t,y)) >= .75*b):
+                full_clocks.append((x,int(t),a,int(e-t)))
+    # Prefer panel-confirmed geometry; retain plausible original clocks.
+    fallback_clocks = list(dict.fromkeys(full_clocks + [
+        (x,y,a,b) for x,y,a,b in clocks if .75*a <= b <= 1.25*a]))
+    # Clock-relative fallback for fragmented team-cell contours.
+    for x,y,a,b in fallback_clocks:
         cx=x+a/2
         # Standard overlay: team cells sit outside the adjacent score panels.
         cw=round(a*.88)
