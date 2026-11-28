@@ -410,7 +410,7 @@ def stabilize_team_numbers(rows: list[dict], schedule: list[dict] | None = None,
             row["team_slots"] = {slot: resolved.get(slot) for slot in SLOTS}
             row["red_team_numbers"] = [resolved[slot] for slot in ("red1", "red2") if slot in resolved]
             row["blue_team_numbers"] = [resolved[slot] for slot in ("blue1", "blue2") if slot in resolved]
-            row["team_number_candidates"] = sorted(set(resolved.values()))
+            row["team_number_candidates"] = sorted({v for v in resolved.values() if v is not None})
             row["team_number_source"] = source
             row["teams_complete"] = len(resolved) == 4 and len(set(resolved.values())) == 4
     return rows
