@@ -13,7 +13,7 @@ from pytesseract import Output
 
 import logging
 
-OCR_VERSION = "3"
+OCR_VERSION = "4"
 def safe_ocr(fn, image, errors, operation, **kwargs):
     """Recover from native OCR failures without losing other observations."""
     try:
@@ -244,6 +244,39 @@ def live_boxes(frame):
                         bl = (right[:,:,0]>85)&(right[:,:,0]<135)&(right[:,:,1]>90)
                         if r.mean()>.35 and bl.mean()>.35:
                             return out
+    # Clock-relative fallback for fragmented team-cell contours.
+    for x,y,a,b in clocks:
+        cx=x+a/2
+        # Standard overlay: team cells sit outside the adjacent score panels.
+        cw=round(a*.88)
+        ch=round(b*.43)
+        top=y+b-2*ch
+        out={"clock":(x,y,a,b)}
+        for side,sign in (("red",-1),("blue",1)):
+            left=round(cx+sign*a*2.03-cw/2)
+            for i in range(2):
+                out[side+str(i+1)]=(left,top+i*ch,cw,ch)
+        valid=True
+        for slot in SLOTS:
+            X,Y,W,H=out[slot]
+            if X<0 or Y<0 or X+W>w or Y+H>h:
+                valid=False
+                break
+            crop=hsv[Y:Y+H,X:X+W]
+            white=(crop[:,:,1]<65)&(crop[:,:,2]>=180)
+            yellow_cell=(crop[:,:,0]>=20)&(crop[:,:,0]<=40)&(crop[:,:,1]>=100)&(crop[:,:,2]>=150)
+            gray=cv2.cvtColor(digit_crop(frame,slot,out[slot]),cv2.COLOR_BGR2GRAY)
+            if (white|yellow_cell).mean()<.55 or not .025<(gray<100).mean()<.45:
+                valid=False
+                break
+        if valid:
+            red=out["red1"]
+            blue=out["blue1"]
+            left=red_mask[y:y+b,red[0]+red[2]:x]
+            right=blue_mask[y:y+b,x+a:blue[0]]
+            if left.size and right.size and left.mean()>.45 and right.mean()>.45:
+                out["detection_method"]="clock_relative"
+                return out
     return {}
 
 
