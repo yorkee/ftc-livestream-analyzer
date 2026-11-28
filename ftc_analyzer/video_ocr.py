@@ -255,7 +255,7 @@ def run_ocr(frame_rows: list[dict], known_team_numbers: Iterable[int] | None = N
     for index, frame in enumerate(frame_rows, start=1):
         boxes = live_boxes(cv2.imread(frame["frame_path"]))
         if not boxes:
-            results.append({**frame, "scoreboard_format": "skipped", "ocr_errors": [], "ocr_version": OCR_VERSION, "ocr_text": "",
+            results.append({**frame, "scoreboard_format": "skipped", "scoreboard_detection_method": "none", "ocr_errors": [], "ocr_version": OCR_VERSION, "ocr_text": "",
                 "ocr_confidence": 0., "match_number_candidate": None, "match_clock": None,
                 "match_clock_seconds": None, "match_clock_confidence": 0.,
                 "red_team_numbers": [], "blue_team_numbers": [], "team_number_ocr": "non-live layout",
@@ -282,6 +282,7 @@ def run_ocr(frame_rows: list[dict], known_team_numbers: Iterable[int] | None = N
         results.append({
             **frame,
             "scoreboard_format": "live",
+            "scoreboard_detection_method": boxes.get("detection_method", "contour"),
             "ocr_errors": errors,
             "ocr_version": OCR_VERSION,
             "ocr_text": text,
