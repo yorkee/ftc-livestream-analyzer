@@ -11,6 +11,25 @@ import numpy as np
 import pytesseract
 from pytesseract import Output
 
+import logging
+
+OCR_VERSION = "6"
+def safe_ocr(fn, image, errors, operation, **kwargs):
+    """Recover from native OCR failures without losing other observations."""
+    try:
+        return fn(image, timeout=15, **kwargs)
+    except pytesseract.TesseractNotFoundError:
+        raise
+    except (pytesseract.TesseractError, RuntimeError) as exc:
+        if not isinstance(exc, pytesseract.TesseractError) and "timeout" not in str(exc).lower():
+            raise
+        detail = {"operation": operation, "return_code": getattr(exc, "status", None),
+                  "error": str(exc), "config": kwargs.get("config")}
+        logging.getLogger(__name__).warning("OCR failure: %s", detail)
+        if errors is not None:
+            errors.append(detail)
+        return {"text": [], "conf": []} if kwargs.get("output_type") == Output.DICT else ""
+
 SLOTS = ("red1", "red2", "blue1", "blue2")
 
 
@@ -65,14 +84,15 @@ def detect_alliance_panels(frame: np.ndarray) -> dict[str, tuple[int, int, int, 
     return {"red": red_panel, "blue": blue_panel}
 
 
-def _read_digits(crop: np.ndarray, roster: set[int] | None) -> tuple[int | None, float, str]:
+def _read_digits(crop: np.ndarray, roster: set[int] | None, errors=None, slot="unknown") -> tuple[int | None, float, str]:
     if crop.size == 0:
         return None, 0., ""
     enlarged = cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
     gray = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(enlarged, cv2.COLOR_BGR2HSV)
     light = cv2.inRange(hsv, (0, 0, 145), (179, 110, 255))
-    variants = (gray, cv2.bitwise_not(light))
+    yellow = cv2.inRange(hsv, (20, 100, 150), (40, 255, 255))
+    variants = (gray, cv2.bitwise_not(cv2.bitwise_or(light, yellow)))
     attempts = []
     debug = []
     for variant_index, img in enumerate(variants):
@@ -80,8 +100,8 @@ def _read_digits(crop: np.ndarray, roster: set[int] | None) -> tuple[int | None,
             img, 15, 15, 15, 15, cv2.BORDER_CONSTANT, value=255
         )
         for psm in (7, 8):
-            data = pytesseract.image_to_data(
-                padded, config=f"--oem 3 --psm {psm} -c tessedit_char_whitelist=0123456789",
+            data = safe_ocr(pytesseract.image_to_data, padded, errors, f"{slot}:variant{variant_index}:psm{psm}",
+                config=f"--oem 3 --psm {psm} -c tessedit_char_whitelist=0123456789",
                 output_type=Output.DICT,
             )
             tokens = [str(t).strip() for t in data.get("text", []) if str(t).strip()]
@@ -107,7 +127,7 @@ def _read_digits(crop: np.ndarray, roster: set[int] | None) -> tuple[int | None,
 
 
 def live_boxes(frame):
-    """Discover white clock and paired team cells in the live scoreboard."""
+    """Discover white clock and paired white or yellow team cells."""
     if frame is None:
         return {}
     h, w = frame.shape[:2]
@@ -119,6 +139,14 @@ def live_boxes(frame):
     boxes = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > w*h*.001]
     clocks = [(x,y,a,b) for x,y,a,b in boxes if abs(x+a/2-w/2)<w*.045
               and .07*w<a<.16*w and .10*h<b<.23*h and (y+b<h*.36 or y>h*.64)]
+    # Team cells may be yellow when a card is issued. Keep clock detection white-only.
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    yellow = cv2.inRange(hsv, (20, 100, 150), (40, 255, 255))
+    yellow[int(h*.36):int(h*.64)] = 0
+    team_mask = cv2.morphologyEx(cv2.bitwise_or(mask, yellow), cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (max(2, round(w*.006)), max(2, round(h*.015)))))
+    team_contours, _ = cv2.findContours(team_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    team_boxes = [cv2.boundingRect(c) for c in team_contours if cv2.contourArea(c) > w*h*.001]
     # Score panels provide a boundary independent of the white field timer.
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     red_mask = ((hsv[:,:,0]<12)|(hsv[:,:,0]>165)) & (hsv[:,:,1]>105) & (hsv[:,:,2]>60)
@@ -150,7 +178,7 @@ def live_boxes(frame):
     for x,y,a,b in clocks:
         out = {"clock": (x,y,a,b)}
         for side in ("red", "blue"):
-            candidates = [(u,v,p,q) for u,v,p,q in boxes if .065*w<p<.19*w
+            candidates = [(u,v,p,q) for u,v,p,q in team_boxes if .065*w<p<.19*w
                           and .045*h<q<.14*h and y-.02*h<v<y+b
                           and v+q<y+b+.06*h and (u+p<x if side=="red" else u>x+a)]
             pairs = []
@@ -169,7 +197,7 @@ def live_boxes(frame):
             return out
     # Recover cells whose white contours merge into the camera footage.
     for x,y,a,b in clocks:
-        bounded = mask.copy()
+        bounded = team_mask.copy()
         bounded[:y] = 0
         bounded[y+b:] = 0
         contours, _ = cv2.findContours(bounded, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -201,7 +229,8 @@ def live_boxes(frame):
                     white = (crop[:,:,1]<65)&(crop[:,:,2]>=180)
                     digits = digit_crop(frame,slot,out[slot])
                     gray = cv2.cvtColor(digits,cv2.COLOR_BGR2GRAY)
-                    if white.mean()<.60 or not .025<(gray<100).mean()<.40:
+                    yellow_cell = (crop[:,:,0]>=20)&(crop[:,:,0]<=40)&(crop[:,:,1]>=100)&(crop[:,:,2]>=150)
+                    if (white | yellow_cell).mean()<.60 or not .025<(gray<100).mean()<.40:
                         valid = False
                         break
                 if valid:
@@ -215,6 +244,109 @@ def live_boxes(frame):
                         bl = (right[:,:,0]>85)&(right[:,:,0]<135)&(right[:,:,1]>90)
                         if r.mean()>.35 and bl.mean()>.35:
                             return out
+    # Recover full clock height from the adjacent colored score panels.
+    # White contours can be split by the timer digits or gamepad icon.
+    full_clocks = []
+    for x,y,a,b in clocks:
+        strips = (red_mask[:,max(0,x-a):x], blue_mask[:,x+a:min(w,x+2*a)])
+        if any(strip.shape[1] == 0 for strip in strips):
+            continue
+        active = (strips[0].mean(axis=1)>.45) & (strips[1].mean(axis=1)>.45)
+        active[int(h*.36):int(h*.64)] = False
+        # Bridge small interruptions caused by white score digits.
+        active = cv2.morphologyEx(active.astype(np.uint8).reshape(-1,1),
+            cv2.MORPH_CLOSE, np.ones((max(3,round(h*.018)),1),np.uint8)).ravel()
+        edges = np.flatnonzero(np.diff(np.r_[0,active,0]))
+        for t,e in zip(edges[::2],edges[1::2]):
+            if (.10*h <= e-t <= .24*h and .70*a <= e-t <= 1.25*a
+                    and max(0,min(e,y+b)-max(t,y)) >= .75*b):
+                full_clocks.append((x,int(t),a,int(e-t)))
+    # Prefer panel-confirmed geometry; retain plausible original clocks.
+    fallback_clocks = list(dict.fromkeys(full_clocks + [
+        (x,y,a,b) for x,y,a,b in clocks if .75*a <= b <= 1.25*a]))
+    # Clock-relative fallback for fragmented team-cell contours.
+    for x,y,a,b in fallback_clocks:
+        cx=x+a/2
+        # Standard overlay: team cells sit outside the adjacent score panels.
+        cw=round(a*.88)
+        ch=round(b*.43)
+        top=y+b-2*ch
+        out={"clock":(x,y,a,b)}
+        for side,sign in (("red",-1),("blue",1)):
+            left=round(cx+sign*a*2.03-cw/2)
+            for i in range(2):
+                out[side+str(i+1)]=(left,top+i*ch,cw,ch)
+        valid=True
+        for slot in SLOTS:
+            X,Y,W,H=out[slot]
+            if X<0 or Y<0 or X+W>w or Y+H>h:
+                valid=False
+                break
+            crop=hsv[Y:Y+H,X:X+W]
+            white=(crop[:,:,1]<65)&(crop[:,:,2]>=180)
+            yellow_cell=(crop[:,:,0]>=20)&(crop[:,:,0]<=40)&(crop[:,:,1]>=100)&(crop[:,:,2]>=150)
+            gray=cv2.cvtColor(digit_crop(frame,slot,out[slot]),cv2.COLOR_BGR2GRAY)
+            if (white|yellow_cell).mean()<.55 or not .025<(gray<100).mean()<.45:
+                valid=False
+                break
+        if valid:
+            red=out["red1"]
+            blue=out["blue1"]
+            left=red_mask[y:y+b,red[0]+red[2]:x]
+            right=blue_mask[y:y+b,x+a:blue[0]]
+            if left.size and right.size and left.mean()>.45 and right.mean()>.45:
+                out["detection_method"]="clock_relative"
+                return out
+    # Independent color-panel fallback: no white clock contour required.
+    active = (red_mask[:,round(w*.35):round(w*.44)].mean(axis=1)>.45) & (
+        blue_mask[:,round(w*.56):round(w*.65)].mean(axis=1)>.45)
+    active[int(h*.36):int(h*.64)] = False
+    active = cv2.morphologyEx(active.astype(np.uint8).reshape(-1,1),
+        cv2.MORPH_CLOSE, np.ones((max(3,round(h*.025)),1),np.uint8)).ravel()
+    edges = np.flatnonzero(np.diff(np.r_[0,active,0]))
+    for t,e in zip(edges[::2],edges[1::2]):
+        b = int(e-t)
+        if not .10*h <= b <= .24*h:
+            continue
+        # Find the inner edges of both score panels using column coverage.
+        red_cols = np.flatnonzero(red_mask[t:e,:w//2].mean(axis=0)>.65)
+        blue_cols = np.flatnonzero(blue_mask[t:e,w//2:].mean(axis=0)>.65)+w//2
+        if not len(red_cols) or not len(blue_cols):
+            continue
+        x = int(red_cols[-1]+1)
+        a = int(blue_cols[0]-x)
+        y = int(t)
+        if not (.07*w<a<.16*w and .70*a<=b<=1.25*a
+                and abs(x+a/2-w/2)<.025*w):
+            continue
+        clock = hsv[y:y+b,x:x+a]
+        if ((clock[:,:,1]<65)&(clock[:,:,2]>=180)).mean()<.45:
+            continue
+        cw,ch = round(a*.88),round(b*.43)
+        out = {"clock":(x,y,a,b)}
+        for side,sign in (("red",-1),("blue",1)):
+            left = round(x+a/2+sign*a*2.03-cw/2)
+            for i in range(2):
+                out[side+str(i+1)] = (left,y+b-2*ch+i*ch,cw,ch)
+        valid = True
+        for slot in SLOTS:
+            X,Y,W,H = out[slot]
+            if X<0 or Y<0 or X+W>w or Y+H>h:
+                valid=False
+                break
+            crop=hsv[Y:Y+H,X:X+W]
+            white=(crop[:,:,1]<65)&(crop[:,:,2]>=180)
+            yellow_cell=(crop[:,:,0]>=20)&(crop[:,:,0]<=40)&(crop[:,:,1]>=100)&(crop[:,:,2]>=150)
+            gray=cv2.cvtColor(digit_crop(frame,slot,out[slot]),cv2.COLOR_BGR2GRAY)
+            if (white|yellow_cell).mean()<.60 or not .025<(gray<100).mean()<.45:
+                valid=False
+                break
+        if valid:
+            left=red_mask[y:y+b,out["red1"][0]+cw:x]
+            right=blue_mask[y:y+b,x+a:out["blue1"][0]]
+            if left.size and right.size and left.mean()>.45 and right.mean()>.45:
+                out["detection_method"]="score_panel_relative"
+                return out
     return {}
 
 
@@ -226,7 +358,7 @@ def digit_crop(frame, slot, box):
     return frame[y+pad:y+h-pad,x+int(w*left):x+int(w*right)]
 
 
-def read_team_slots(frame, known_team_numbers=None):
+def read_team_slots(frame, known_team_numbers=None, errors=None):
     slots = dict.fromkeys(SLOTS)
     boxes = live_boxes(frame)
     if not boxes:
@@ -236,12 +368,12 @@ def read_team_slots(frame, known_team_numbers=None):
     for slot in SLOTS:
         crop = digit_crop(frame, slot, boxes[slot])
         enlarged = cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
-        data = pytesseract.image_to_data(enlarged, config="--psm 7 -c tessedit_char_whitelist=0123456789", output_type=Output.DICT)
+        data = safe_ocr(pytesseract.image_to_data, enlarged, errors, f"{slot}:primary", config="--psm 7 -c tessedit_char_whitelist=0123456789", output_type=Output.DICT)
         token = "".join(t.strip() for t in data["text"] if t.strip())
         confidence = max((float(c) for c in data["conf"] if float(c)>=0), default=0.)
         value = int(token) if re.fullmatch(r"[1-9][0-9]{2,4}", token) else None
         if value is None or (roster is not None and value not in roster):
-            value, confidence, extra = _read_digits(crop, roster)
+            value, confidence, extra = _read_digits(crop, roster, errors, slot)
             token += " " + extra
         slots[slot] = value
         raw.append(f"{slot}: {token}")
@@ -344,11 +476,12 @@ def stabilize_team_numbers(rows: list[dict], schedule: list[dict] | None = None,
                 conflicts = sum(k in individual and individual[k]!=v for k,v in (official or {}).items())
                 resolved = official.copy() if official and official_agreements >= 2 and not conflicts else individual
                 source = "first_schedule_verified" if official and resolved == official and official_agreements >= 2 and not conflicts else "single_frame_ocr"
+            resolved = {k: v for k, v in resolved.items() if v is not None}
             row["team_slots_voted"] = {slot: (voted if enable_voting else individual).get(slot) for slot in SLOTS}
             row["team_slots"] = {slot: resolved.get(slot) for slot in SLOTS}
             row["red_team_numbers"] = [resolved[slot] for slot in ("red1", "red2") if slot in resolved]
             row["blue_team_numbers"] = [resolved[slot] for slot in ("blue1", "blue2") if slot in resolved]
-            row["team_number_candidates"] = sorted(set(resolved.values()))
+            row["team_number_candidates"] = sorted({v for v in resolved.values() if v is not None})
             row["team_number_source"] = source
             row["teams_complete"] = len(resolved) == 4 and len(set(resolved.values())) == 4
     return rows
