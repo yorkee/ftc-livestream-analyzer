@@ -265,9 +265,9 @@ with manual_tab:
 
     st.divider()
     st.subheader("3. Read scoreboard text with OCR")
-    filter_roster = st.checkbox("Enable FIRST roster filtering", value=False)
-    vote_frames = st.checkbox("Enable multi-frame voting", value=False)
-    correct_schedule = st.checkbox("Enable FIRST schedule correction", value=False)
+    filter_roster = st.checkbox("Enable FIRST roster filtering", value=True)
+    vote_frames = st.checkbox("Enable multi-frame voting", value=True)
+    correct_schedule = st.checkbox("Enable FIRST schedule correction", value=True)
     show_raw = st.checkbox("Show raw OCR results", value=True)
     show_crops = st.checkbox("Show detected crop regions", value=True)
     if (filter_roster or correct_schedule) and not (event_code and first_username and first_token):
