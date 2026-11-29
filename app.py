@@ -49,7 +49,7 @@ from ftc_analyzer.match_windows_ui import render_match_windows, render_windows_i
 
 manual_tab, queue_tab, viewer_tab = st.tabs(["Manual Analyzer", "Competition Queue", "Match Windows Viewer"])
 with viewer_tab:
-    render_windows_import()
+    render_windows_import(first_username, first_token)
 with queue_tab:
     render_competition_queue(DATA_DIR, interval, max_height)
 with manual_tab:
