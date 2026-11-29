@@ -177,7 +177,7 @@ def render_verification(username, token):
 
 def render_windows_import(username="", token=""):
     st.header("Match Windows Viewer")
-    view, rebuild, verify = st.tabs(["View saved windows", "Rebuild from OCR", "Verify against FIRST"])
+    view, rebuild, verify, publish = st.tabs(["View saved windows", "Rebuild from OCR", "Verify against FIRST", "Publish to Supabase"])
     with view:
         render_saved_windows()
     with rebuild:
@@ -185,3 +185,7 @@ def render_windows_import(username="", token=""):
 
     with verify:
         render_verification(username, token)
+
+    with publish:
+        from ftc_analyzer.publication_ui import render_publication
+        render_publication()
