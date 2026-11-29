@@ -13,7 +13,7 @@ from pytesseract import Output
 
 import logging
 
-OCR_VERSION = "5"
+OCR_VERSION = "6"
 def safe_ocr(fn, image, errors, operation, **kwargs):
     """Recover from native OCR failures without losing other observations."""
     try:
@@ -296,6 +296,56 @@ def live_boxes(frame):
             right=blue_mask[y:y+b,x+a:blue[0]]
             if left.size and right.size and left.mean()>.45 and right.mean()>.45:
                 out["detection_method"]="clock_relative"
+                return out
+    # Independent color-panel fallback: no white clock contour required.
+    active = (red_mask[:,round(w*.35):round(w*.44)].mean(axis=1)>.45) & (
+        blue_mask[:,round(w*.56):round(w*.65)].mean(axis=1)>.45)
+    active[int(h*.36):int(h*.64)] = False
+    active = cv2.morphologyEx(active.astype(np.uint8).reshape(-1,1),
+        cv2.MORPH_CLOSE, np.ones((max(3,round(h*.025)),1),np.uint8)).ravel()
+    edges = np.flatnonzero(np.diff(np.r_[0,active,0]))
+    for t,e in zip(edges[::2],edges[1::2]):
+        b = int(e-t)
+        if not .10*h <= b <= .24*h:
+            continue
+        # Find the inner edges of both score panels using column coverage.
+        red_cols = np.flatnonzero(red_mask[t:e,:w//2].mean(axis=0)>.65)
+        blue_cols = np.flatnonzero(blue_mask[t:e,w//2:].mean(axis=0)>.65)+w//2
+        if not len(red_cols) or not len(blue_cols):
+            continue
+        x = int(red_cols[-1]+1)
+        a = int(blue_cols[0]-x)
+        y = int(t)
+        if not (.07*w<a<.16*w and .70*a<=b<=1.25*a
+                and abs(x+a/2-w/2)<.025*w):
+            continue
+        clock = hsv[y:y+b,x:x+a]
+        if ((clock[:,:,1]<65)&(clock[:,:,2]>=180)).mean()<.45:
+            continue
+        cw,ch = round(a*.88),round(b*.43)
+        out = {"clock":(x,y,a,b)}
+        for side,sign in (("red",-1),("blue",1)):
+            left = round(x+a/2+sign*a*2.03-cw/2)
+            for i in range(2):
+                out[side+str(i+1)] = (left,y+b-2*ch+i*ch,cw,ch)
+        valid = True
+        for slot in SLOTS:
+            X,Y,W,H = out[slot]
+            if X<0 or Y<0 or X+W>w or Y+H>h:
+                valid=False
+                break
+            crop=hsv[Y:Y+H,X:X+W]
+            white=(crop[:,:,1]<65)&(crop[:,:,2]>=180)
+            yellow_cell=(crop[:,:,0]>=20)&(crop[:,:,0]<=40)&(crop[:,:,1]>=100)&(crop[:,:,2]>=150)
+            gray=cv2.cvtColor(digit_crop(frame,slot,out[slot]),cv2.COLOR_BGR2GRAY)
+            if (white|yellow_cell).mean()<.60 or not .025<(gray<100).mean()<.45:
+                valid=False
+                break
+        if valid:
+            left=red_mask[y:y+b,out["red1"][0]+cw:x]
+            right=blue_mask[y:y+b,x+a:out["blue1"][0]]
+            if left.size and right.size and left.mean()>.45 and right.mean()>.45:
+                out["detection_method"]="score_panel_relative"
                 return out
     return {}
 
