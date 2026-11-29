@@ -8,19 +8,30 @@ from ftc_analyzer.first_api import BASE_URL
 def fetch_official_matches(season, event_code, username, token):
     if not re.fullmatch(r"[A-Za-z0-9]+", event_code):
         raise ValueError("Invalid FIRST event code")
-    response = requests.get(f"{BASE_URL}/{int(season)}/matches/{event_code}",
-                            auth=(username, token), timeout=45,
-                            headers={"Accept": "application/json"})
-    response.raise_for_status()
-    payload = response.json()
-    matches = payload.get("matches", payload.get("Matches"))
-    if not isinstance(matches, list) or not matches:
+    matches = []
+    for level in ("qual", "playoff"):
+        response = requests.get(f"{BASE_URL}/{int(season)}/matches/{event_code}",
+                                params={"tournamentLevel": level},
+                                auth=(username, token), timeout=45,
+                                headers={"Accept": "application/json"})
+        response.raise_for_status()
+        payload = response.json()
+        records = payload.get("matches", payload.get("Matches"))
+        if not isinstance(records, list):
+            raise ValueError(f"Unexpected FIRST {level} match results")
+        for record in records:
+            normalized = phase(record.get("tournamentLevel"))
+            expected = phase(level)
+            if normalized != expected:
+                raise ValueError(f"Unexpected FIRST tournament level {record.get('tournamentLevel')!r} for {level} request")
+            matches.append(record)
+    if not matches:
         raise ValueError("FIRST returned no official match results")
     return matches
 
 def phase(value):
     return {"qual":"qualification", "qualification":"qualification",
-            "playoff":"playoff"}.get(str(value).lower())
+            "playoff":"playoff", "elimination":"playoff", "elim":"playoff"}.get(str(value).strip().lower())
 
 def integer(value):
     if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
@@ -72,8 +83,12 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
                 raise ValueError("Expected four distinct teams")
             key = phase(window.get("match_phase")), integer(window["match_number"])
             matches = index.get(key, [])
+            row["official_available_match_numbers"] = sorted(n for p, n in index if p == key[0])
+            row["official_candidate_count"] = len(matches)
+            if not matches:
+                raise ValueError("Official match missing")
             if len(matches) != 1:
-                raise ValueError("Official match missing or ambiguous")
+                raise ValueError("Official match ambiguous")
             match = matches[0]
             teams = [integer(t["teamNumber"]) for t in match["teams"]]
             row["official_teams"] = sorted(teams)
