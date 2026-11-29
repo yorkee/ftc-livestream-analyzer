@@ -9,7 +9,7 @@ def fetch_official_matches(season, event_code, username, token):
     if not re.fullmatch(r"[A-Za-z0-9]+", event_code):
         raise ValueError("Invalid FIRST event code")
     matches = []
-    for level in ("qual", "playoff"):
+    for level in ("qual",):
         response = requests.get(f"{BASE_URL}/{int(season)}/matches/{event_code}",
                                 params={"tournamentLevel": level},
                                 auth=(username, token), timeout=45,
@@ -82,6 +82,13 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
             if len(observed) != 4 or len(set(observed)) != 4 or min(observed) <= 0:
                 raise ValueError("Expected four distinct teams")
             key = phase(window.get("match_phase")), integer(window["match_number"])
+            if key[0] not in ("qualification", "playoff") or key[1] <= 0:
+                raise ValueError("Invalid match identity")
+            if key[0] == "playoff":
+                row.update(verification_status="ocr_validated",
+                           verification_reason="Playoff OCR evidence passed; official match lookup skipped",
+                           youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
+                continue
             matches = index.get(key, [])
             row["official_available_match_numbers"] = sorted(n for p, n in index if p == key[0])
             row["official_candidate_count"] = len(matches)
@@ -100,8 +107,8 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
             row["verification_reason"] = str(exc)
     # Preserve separate plays; exact duplicate occurrences require review.
     counts = Counter((r["youtube_video_id"], r.get("match_phase"), r.get("match_number"), r.get("estimated_start_seconds"))
-                     for r in report if r["verification_status"] == "verified")
+                     for r in report if r["verification_status"] in ("verified", "ocr_validated"))
     for r in report:
-        if r["verification_status"] == "verified" and counts[(r["youtube_video_id"], r.get("match_phase"), r.get("match_number"), r.get("estimated_start_seconds"))] > 1:
+        if r["verification_status"] in ("verified", "ocr_validated") and counts[(r["youtube_video_id"], r.get("match_phase"), r.get("match_number"), r.get("estimated_start_seconds"))] > 1:
             r.update(verification_status="review", verification_reason="Duplicate occurrence")
     return report
