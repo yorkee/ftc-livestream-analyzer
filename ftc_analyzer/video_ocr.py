@@ -308,7 +308,7 @@ def run_ocr(frame_rows: list[dict], known_team_numbers: Iterable[int] | None = N
         return stabilize_team_numbers(results, schedule if enable_schedule else None, enable_voting=enable_voting)
     return results
 
-MATCH_WINDOW_VERSION = "2"
+MATCH_WINDOW_VERSION = "3"
 
 def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) -> list[dict]:
     """Consolidate nearby observations using match identity and teleop anchors."""
@@ -399,6 +399,34 @@ def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) ->
                         for r in observations if r.get("match_clock_seconds") is not None)
         moving = any(0 < c1-c2 and abs((c1-c2)-(t2-t1)) <= max(4, interval_seconds)
                      for (t1,c1),(t2,c2) in zip(clocks, clocks[1:]))
+        method = "preferred_teleop" if start is not None else None
+        # Only use fallback anchors supported by actual countdown movement.
+        if len(estimates) < 2 and len(consensus) == 4:
+            candidates = sorted((r["timestamp_seconds"], r["match_clock_seconds"])
+                for r in observations
+                if r.get("match_clock_seconds") is not None
+                and len(teams(r) & set(consensus)) >= 3)
+            for name, low, high, duration in (
+                    ("extended_teleop", 5, 115, 158),
+                    ("autonomous", 125, 149, 150)):
+                supported = set()
+                for (t1,c1),(t2,c2) in zip(candidates, candidates[1:]):
+                    if (low <= c2 < c1 <= high and 0 < t2-t1 <= 3*interval_seconds
+                            and abs((c1-c2)-(t2-t1)) <= 3):
+                        supported.update(((t1,c1),(t2,c2)))
+                offsets = sorted(t - (duration-c) for t,c in supported)
+                if len(offsets) < 2:
+                    continue
+                clusters = [[v for v in offsets if abs(v-e) <= 3] for e in offsets]
+                best = max(clusters, key=len)
+                if len(best) < 2 or len(best)*2 <= len(offsets):
+                    continue
+                if start is not None and abs(median(best)-start) > 3:
+                    continue
+                start = max(0, round(median(best)))
+                estimates = best
+                method = name
+                break
         review = start is None or len(consensus) != 4 or not moving
         windows.append({
             "match_number": number, "match_phase": phase,
@@ -415,11 +443,43 @@ def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) ->
             "start_offset_seconds": start,
             "start_offset": format_timestamp(start) if start is not None else None,
             "start_estimate_samples": len(estimates),
+            "start_estimate_method": method,
             "countdown_progression": moving,
             "needs_review": review,
-            "boundary_note": ("Teleop consensus: timestamp - (158 - clock)."
-                              if start is not None else "No reliable teleop anchor; review required."),
+            "boundary_note": (f"Start estimate: {method}."
+                              if start is not None else "No reliable timer anchor; review required."),
         })
+    # Classification is diagnostic; never delete a window or deduplicate plays.
+    for i, window in enumerate(windows):
+        phase = window["match_phase"]
+        same = lambda other: (other["match_phase"] == phase
+            and other["match_number"] == window["match_number"]
+            and len(window["team_numbers_seen"]) == 4
+            and other["team_numbers_seen"] == window["team_numbers_seen"])
+        played = lambda other: (not other["needs_review"]
+            and other["start_estimate_samples"] >= 2
+            and other["match_phase"] in ("qualification", "playoff"))
+        if phase not in ("qualification", "playoff"):
+            kind = "practice_candidate"
+        elif played(window):
+            kind = "played"
+        elif (not window["countdown_progression"]
+              and window["estimated_start_seconds"] is None
+              and any(same(other) and played(other) for other in windows[i+1:])):
+            kind = "waiting"
+        elif (i and window["frames_seen"] == 1
+              and not window["countdown_progression"]
+              and window["estimated_start_seconds"] is None
+              and played(windows[i-1])
+              and windows[i-1]["match_phase"] == phase
+              and windows[i-1]["match_number"] != window["match_number"]
+              and windows[i-1]["team_numbers_seen"] == window["team_numbers_seen"]
+              and window["first_seen_seconds"] - windows[i-1]["last_seen_seconds"] <= 2*interval_seconds):
+            kind = "ocr_error_candidate"
+        else:
+            kind = "needs_review"
+        window["window_classification"] = kind
+        window["eligible_for_verification"] = kind == "played"
     return windows
 
 def save_ocr_results(rows: list[dict], json_path: Path, csv_path: Path) -> None:
