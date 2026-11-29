@@ -143,14 +143,14 @@ def render_rebuild_windows():
 
 def render_verification(username, token):
     from ftc_analyzer.match_verification import fetch_official_matches, verify_windows, video_id
-    st.caption("Read-only FIRST verification. No OCR or database writes.")
+    st.caption("Read-only validation: official FIRST qualification verification and OCR-only playoff validation. No OCR or database writes.")
     upload = st.file_uploader("Upload V3 windows.json", type=["json"], key="verify_windows")
     season = st.number_input("Verification season", min_value=2023, max_value=2035, value=2026)
     event = st.text_input("Verification FIRST event code").strip().upper()
     url = st.text_input("Expected original YouTube URL", key="verify_video").strip()
     if not upload:
         return
-    identity = hashlib.sha256(upload.getvalue() + repr((season,event,url,username)).encode()).hexdigest()
+    identity = hashlib.sha256(upload.getvalue() + repr((season,event,url,username,"playoff_ocr_v1")).encode()).hexdigest()
     if st.button("Verify against FIRST", disabled=not (event and url and username and token)):
         st.session_state.pop("verification_report", None)
         try:
@@ -166,13 +166,13 @@ def render_verification(username, token):
     if saved and saved[0] == identity:
         report = saved[1]
         counts = Counter(r["verification_status"] for r in report)
-        for col, status in zip(st.columns(3), ("verified", "review", "excluded")):
-            col.metric(status.title(), counts[status])
+        for col, status in zip(st.columns(4), ("verified", "ocr_validated", "review", "excluded")):
+            col.metric(status.replace("_", " ").title(), counts[status])
         st.dataframe(pd.DataFrame(report), use_container_width=True,
                      column_config={"youtube_link": st.column_config.LinkColumn("YouTube link")})
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json")
-        st.caption("Verified means official match identity and team set agree; video provenance and timestamp accuracy are not independently verified.")
+        st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
 
 
 def render_windows_import(username="", token=""):
