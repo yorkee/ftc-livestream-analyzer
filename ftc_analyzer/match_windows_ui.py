@@ -141,6 +141,78 @@ def render_rebuild_windows():
         st.error(f"Invalid input: {exc}")
 
 
+def review_windows(windows, season, event, url, key):
+    from copy import deepcopy
+    from ftc_analyzer.match_verification import video_id
+    identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url)).encode()).hexdigest()[:20]
+    prefix = key + "_review_" + identity
+    state = prefix + "_rows"
+    if state not in st.session_state:
+        st.session_state[state] = deepcopy(windows)
+    rows = st.session_state[state]
+    with st.expander("Manual Review & Correction"):
+        st.caption("Confirm playback yourself before marking a recording played. Original OCR evidence is preserved.")
+        options = list(range(len(rows))) + [-1]
+        selected = st.selectbox("Recording", options, format_func=lambda i: "Add match recording" if i == -1 else f"{i+1}: {rows[i].get('match_phase')} {rows[i].get('match_number')} · {rows[i].get('first_seen')} · {rows[i].get('window_classification')}", key=prefix+"_select")
+        row = rows[selected] if selected >= 0 else {}
+        revision = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:12]
+        form = prefix + str(selected) + revision
+        with st.form(form):
+            number = st.number_input("Match number", min_value=1, value=max(1,int(row.get("match_number") or 1)))
+            phases = ["qualification", "playoff"]
+            match_phase = st.selectbox("Phase", phases, index=int(row.get("match_phase") == "playoff"))
+            teams = st.text_input("Four team numbers (comma separated)", value=", ".join(map(str,row.get("team_numbers_seen") or [])))
+            start = st.number_input("Start timestamp (seconds)", min_value=0, value=int(row.get("estimated_start_seconds") or row.get("first_seen_seconds") or 0))
+            classes = ["played", "waiting", "practice_candidate", "ocr_error_candidate", "needs_review"]
+            classification = st.selectbox("Classification", classes, index=classes.index(row["window_classification"]) if row.get("window_classification") in classes else 0)
+            reason = st.text_input("Correction reason")
+            confirmed = st.checkbox("I manually checked this recording and confirm the match, teams and start time")
+            apply = st.form_submit_button("Apply correction")
+        if apply:
+            try:
+                if not reason.strip():
+                    raise ValueError("A correction reason is required")
+                edited = deepcopy(row)
+                original = deepcopy(row.get("manual_correction", {}).get("original", row)) if selected >= 0 else None
+                if classification == "played":
+                    if not confirmed:
+                        raise ValueError("Confirm playback before marking played")
+                    parsed = [int(t.strip()) for t in teams.split(",")]
+                    if len(parsed) != 4 or len(set(parsed)) != 4 or min(parsed) <= 0:
+                        raise ValueError("Enter four distinct positive team numbers")
+                    v = video_id(url)
+                    edited.update(match_number=int(number), match_phase=match_phase, team_numbers_seen=sorted(parsed),
+                                  estimated_start_seconds=int(start), start_offset_seconds=int(start),
+                                  estimated_start=f"{int(start)//3600:02d}:{int(start)//60%60:02d}:{int(start)%60:02d}",
+                                  start_offset=f"{int(start)//3600:02d}:{int(start)//60%60:02d}:{int(start)%60:02d}",
+                                  youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={int(start)}s",
+                                  season_year=int(season), event_code=event)
+                    if selected == -1:
+                        edited.update(first_seen_seconds=int(start), first_seen=edited["estimated_start"])
+                elif selected == -1:
+                    raise ValueError("New recordings must be confirmed played")
+                edited.update(window_classification=classification, eligible_for_verification=classification=="played",
+                              needs_review=classification=="needs_review",
+                              manual_correction={"original":original,"reason":reason.strip(),"confirmed_played":classification=="played" and confirmed})
+                if selected == -1:
+                    rows.append(edited)
+                else:
+                    rows[selected] = edited
+                st.rerun()
+            except (ValueError, TypeError) as exc:
+                st.error(str(exc))
+        if selected >= 0 and row.get("manual_correction") and st.button("Reset selected correction", key=form+"_reset"):
+            original = row["manual_correction"]["original"]
+            if original is None:
+                rows.pop(selected)
+            else:
+                rows[selected] = deepcopy(original)
+            st.rerun()
+        st.dataframe(pd.DataFrame([{k:r.get(k) for k in ("match_phase","match_number","estimated_start_seconds","team_numbers_seen","window_classification","youtube_link")} | {"corrected":bool(r.get("manual_correction"))} for r in rows]), use_container_width=True, column_config={"youtube_link":st.column_config.LinkColumn("YouTube")})
+        st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+"_save")
+    return rows
+
+
 def render_verification(username, token, context=None, key="verify"):
     from ftc_analyzer.match_verification import fetch_official_matches, verify_windows, video_id
     st.caption("Read-only validation: official FIRST qualification verification and OCR-only playoff validation. No OCR or database writes.")
@@ -167,7 +239,12 @@ def render_verification(username, token, context=None, key="verify"):
         event, url = event.strip().upper(), url.strip()
         if not windows:
             return
-        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"playoff_ocr_v1")).encode()).hexdigest()
+        if url:
+            base = clean_video_url(url)
+            sep = "&" if "?" in base else "?"
+            windows = [{**row, "youtube_link": row.get("youtube_link") or f"{base}{sep}t={int(row.get('estimated_start_seconds') or row.get('first_seen_seconds') or 0)}s"} for row in windows]
+        windows = review_windows(windows, season, event, url, key)
+        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v1")).encode()).hexdigest()
     except (ValueError, TypeError, KeyError) as exc:
         st.error(f"Invalid verification input: {exc}")
         return
