@@ -45,13 +45,13 @@ with st.sidebar:
     st.caption("10 seconds is the initial default. This downloads video and samples frames; audio transcription is not used.")
 
 from ftc_analyzer.competition_queue_ui import render_competition_queue
-from ftc_analyzer.match_windows_ui import render_match_windows, render_windows_import
+from ftc_analyzer.match_windows_ui import render_match_windows, render_windows_import, render_verification
 
 manual_tab, queue_tab, viewer_tab = st.tabs(["Manual Analyzer", "Competition Queue", "Match Windows Viewer"])
 with viewer_tab:
     render_windows_import(first_username, first_token)
 with queue_tab:
-    render_competition_queue(DATA_DIR, interval, max_height)
+    render_competition_queue(DATA_DIR, interval, max_height, first_username, first_token)
 with manual_tab:
     st.subheader("1. Video and event")
     source = st.radio("Video source", ["YouTube", "Local video file", "Captured frame folder"], horizontal=True)
@@ -152,6 +152,7 @@ with manual_tab:
         st.session_state.ocr_rows = None
     if "match_windows" not in st.session_state:
         st.session_state.match_windows = None
+        st.session_state.pop("manual_verification_context", None)
 
     if source == "YouTube" and st.button("Inspect YouTube video", type="secondary", disabled=not youtube_url):
         try:
@@ -206,6 +207,7 @@ with manual_tab:
         st.session_state.frame_rows = None
         st.session_state.ocr_rows = None
         st.session_state.match_windows = None
+        st.session_state.pop("manual_verification_context", None)
     st.info(f"Sampling every {interval} seconds. Cached downloads are reused automatically.")
     if source == "Local video file":
         st.session_state.video_path = str(local_path) if local_path else None
@@ -229,6 +231,7 @@ with manual_tab:
                 st.session_state.frame_rows = rows
                 st.session_state.ocr_rows = None
                 st.session_state.match_windows = None
+                st.session_state.pop("manual_verification_context", None)
                 st.success(f"Imported {len(rows):,} frames without copying.")
                 if skipped:
                     st.warning(f"Skipped {skipped} unreadable images.")
@@ -244,6 +247,7 @@ with manual_tab:
             st.session_state.frame_rows = frames
             st.session_state.ocr_rows = None
             st.session_state.match_windows = None
+            st.session_state.pop("manual_verification_context", None)
             st.success(f"Captured {len(frames):,} frames.")
         except Exception as exc:
             st.exception(exc)
@@ -299,6 +303,7 @@ with manual_tab:
 
     restart_ocr = st.checkbox("Restart OCR instead of resuming checkpoint", value=False)
     if st.button("Run OCR on captured frames", disabled=not frame_rows):
+        st.session_state.pop("manual_verification_context", None)
         try:
             known_teams = None
             schedule = None
@@ -353,6 +358,7 @@ with manual_tab:
                 live_preview.empty()
             st.session_state.ocr_rows = ocr_rows
             st.session_state.match_windows = build_observed_match_windows(ocr_rows, int(interval))
+            st.session_state.manual_verification_context = {"windows": st.session_state.match_windows, "season": int(season), "event": event_code.strip().upper(), "url": youtube_url.strip()}
             export_key = f"{key}_{interval}s"
             save_ocr_results(ocr_rows, OCR_DIR / f"{export_key}.json", OCR_DIR / f"{export_key}.csv")
             st.success(f"OCR complete: processed {len(ocr_rows):,} frames. Results saved under data/ocr/.")
@@ -373,7 +379,13 @@ with manual_tab:
         st.download_button("Download OCR results (JSON)", json.dumps(ocr_rows, indent=2),
                            file_name="ftc_ocr_results.json", mime="application/json")
 
-        render_match_windows(st.session_state.match_windows or [], youtube_url, "manual")
+        context = st.session_state.get("manual_verification_context")
+        if context and context["windows"] == st.session_state.match_windows:
+            render_match_windows([{**row, "season_year": context["season"], "event_code": context["event"]} for row in context["windows"]], context["url"], "manual")
+            st.subheader("4. Verify match windows")
+            render_verification(first_username, first_token, context, key="manual_verify")
+        else:
+            render_match_windows(st.session_state.match_windows or [], youtube_url, "manual")
 
     with st.expander("Troubleshooting and limitations"):
         st.markdown("""
