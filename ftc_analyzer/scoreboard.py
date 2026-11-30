@@ -13,7 +13,7 @@ from pytesseract import Output
 
 import logging
 
-OCR_VERSION = "6"
+OCR_VERSION = "7"
 def safe_ocr(fn, image, errors, operation, **kwargs):
     """Recover from native OCR failures without losing other observations."""
     try:
@@ -358,6 +358,49 @@ def digit_crop(frame, slot, box):
     return frame[y+pad:y+h-pad,x+int(w*left):x+int(w*right)]
 
 
+def isolate_digits(frame, slot, box):
+    """Find a regularly spaced, aligned digit run inside the full team cell."""
+    x,y,w,h = box
+    cell = frame[y:y+h,x:x+w]
+    if cell.size == 0:
+        return None
+    gray = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY)
+    mask = (gray < 100).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    candidates = []
+    for i,(a,b,c,d,area) in enumerate(stats[1:],1):
+        if (.25*h <= d <= .65*h and .06*h <= c <= .40*h
+                and .12*h <= b and b+d <= .90*h
+                and .15 <= area/(c*d) <= .90):
+            candidates.append((int(a),int(b),int(c),int(d),i))
+    candidates.sort()
+    runs = []
+    for length in (3,4,5):
+        for run in combinations(candidates,length):
+            heights = [p[3] for p in run]
+            tops = [p[1] for p in run]
+            bottoms = [p[1]+p[3] for p in run]
+            gaps = [q[0]-p[0]-p[2] for p,q in zip(run,run[1:])]
+            if (max(heights)-min(heights) > .09*h or
+                    max(tops)-min(tops) > .09*h or
+                    max(bottoms)-min(bottoms) > .09*h or
+                    any(g < 0 or g > .19*h for g in gaps)):
+                continue
+            edge = w-run[-1][0]-run[-1][2] if slot.startswith("red") else run[0][0]
+            if not .015*w <= edge <= .24*w:
+                continue
+            runs.append((length,-max(gaps),-abs(edge-.10*w),run))
+    if not runs:
+        return None
+    run = max(runs)[-1]
+    # Keep only selected glyphs, excluding even dark monochrome logos.
+    selected = np.isin(labels,[p[4] for p in run])
+    a,b = run[0][0],min(p[1] for p in run)
+    e,f = run[-1][0]+run[-1][2],max(p[1]+p[3] for p in run)
+    glyphs = np.where(selected[b:f,a:e],0,255).astype(np.uint8)
+    return cv2.copyMakeBorder(glyphs,4,4,4,4,cv2.BORDER_CONSTANT,value=255)
+
+
 def read_team_slots(frame, known_team_numbers=None, errors=None):
     slots = dict.fromkeys(SLOTS)
     boxes = live_boxes(frame)
@@ -375,6 +418,20 @@ def read_team_slots(frame, known_team_numbers=None, errors=None):
         if value is None or (roster is not None and value not in roster):
             value, confidence, extra = _read_digits(crop, roster, errors, slot)
             token += " " + extra
+        isolated = isolate_digits(frame, slot, boxes[slot])
+        if isolated is not None:
+            enlarged_digits = cv2.resize(isolated,None,fx=4,fy=4,interpolation=cv2.INTER_CUBIC)
+            votes = []
+            for psm in (7,8):
+                result = safe_ocr(pytesseract.image_to_data, enlarged_digits, errors,
+                    f"{slot}:isolated:psm{psm}", config=f"--psm {psm} -c tessedit_char_whitelist=0123456789",
+                    output_type=Output.DICT)
+                digits = "".join(str(t).strip() for t in result.get("text",[]) if str(t).strip())
+                token += f" isolated{psm}:{digits}"
+                if re.fullmatch(r"[1-9][0-9]{2,4}",digits) and (roster is None or int(digits) in roster):
+                    votes.append((int(digits),max((float(c) for c in result.get("conf",[]) if float(c)>=0),default=0.)))
+            if len(votes)==2 and votes[0][0]==votes[1][0]:
+                value, confidence = votes[0][0],max(v[1] for v in votes)
         slots[slot] = value
         raw.append(f"{slot}: {token}")
         if value is not None:
