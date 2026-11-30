@@ -213,6 +213,65 @@ def review_windows(windows, season, event, url, key):
     return rows
 
 
+def render_publication(report, season, event, url, key, job_id=None):
+    import os
+    import requests
+    from ftc_analyzer.match_verification import video_id
+    st.subheader("Publish to Supabase")
+    eligible = [r for r in report if r.get("verification_status") in ("verified", "ocr_validated")]
+    st.caption(f"{len(eligible)} eligible recordings; {len(report)-len(eligible)} excluded or requiring verification review.")
+    endpoint = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    secret = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not endpoint or not secret:
+        st.info("Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the Streamlit server.")
+        return
+    if not eligible:
+        return
+    payload = dict(p_season_year=int(season), p_event_code=event, p_youtube_video_id=video_id(url),
+                   p_windows=eligible, p_processing_job_id=job_id)
+    fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    preview_key = key + "_publication_preview"
+    result_key = key + "_publication_result"
+    def call(dry_run):
+        response = requests.post(endpoint + "/rest/v1/rpc/publish_ftc_match_windows",
+            headers={"apikey":secret,"Authorization":"Bearer "+secret},
+            json={**payload,"p_dry_run":dry_run}, timeout=90)
+        if not response.ok:
+            raise ValueError(f"Publication API HTTP {response.status_code}: {response.text[:1500]}")
+        result = response.json()
+        if not isinstance(result, dict) or result.get("dry_run") is not dry_run or not isinstance(result.get("results"), list):
+            raise ValueError("Unexpected publication API response")
+        return result
+    if st.button("Preview publication (dry run)", key=key+"_preview_run"):
+        st.session_state.pop(preview_key,None)
+        st.session_state.pop(result_key,None)
+        try:
+            st.session_state[preview_key] = (fingerprint, call(True))
+        except (requests.RequestException, ValueError) as exc:
+            st.error(f"Preview failed: {exc}")
+    saved = st.session_state.get(preview_key)
+    if not saved or saved[0] != fingerprint:
+        return
+    preview = saved[1]
+    for col, label, field in zip(st.columns(3), ("To insert","Existing / duplicate","Review"), ("insert_count","skip_count","review_count")):
+        col.metric(label, preview.get(field,0))
+    st.dataframe(pd.DataFrame(preview["results"]), use_container_width=True)
+    if preview.get("review_count"):
+        st.warning("The database applies additional identity and gameplay checks. Resolve rejected recordings before publishing this batch.")
+    confirmed = st.checkbox("I reviewed this preview and authorize database writes", key=key+"_confirm_"+fingerprint)
+    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or bool(preview.get("review_count")) or not preview.get("insert_count")):
+        try:
+            st.session_state[result_key] = (fingerprint, call(False))
+        except (requests.RequestException, ValueError) as exc:
+            st.error(f"Publication failed or outcome uncertain: {exc}. Run a new preview before retrying.")
+    result = st.session_state.get(result_key)
+    if result and result[0] == fingerprint:
+        actual = result[1]
+        st.write(f"Publication result: {actual.get('insert_count',0)} inserted, {actual.get('skip_count',0)} skipped, {actual.get('review_count',0)} review.")
+        st.dataframe(pd.DataFrame(actual["results"]), use_container_width=True)
+        st.download_button("Download publication result", json.dumps(actual,indent=2), file_name="publication_result.json", mime="application/json", key=key+"_publication_download")
+
+
 def render_verification(username, token, context=None, key="verify"):
     from ftc_analyzer.match_verification import fetch_official_matches, verify_windows, video_id
     st.caption("Read-only validation: official FIRST qualification verification and OCR-only playoff validation. No OCR or database writes.")
@@ -270,6 +329,7 @@ def render_verification(username, token, context=None, key="verify"):
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json", key=key + "_download")
         st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
+        render_publication(report, season, event, url, key, context.get("job_id") if context else None)
 
 
 def render_windows_import(username="", token=""):
