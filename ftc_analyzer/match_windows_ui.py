@@ -153,7 +153,7 @@ def review_windows(windows, season, event, url, key):
     with st.expander("Manual Review & Correction"):
         st.caption("Confirm playback yourself before marking a recording played. Original OCR evidence is preserved.")
         table_revision = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
-        st.caption("Click a recording row to edit it below. Sort columns to find a match.")
+        st.caption("Check the Edit box beside one recording to open its correction form below.")
         table = pd.DataFrame([
             {"phase": r.get("match_phase"), "match": r.get("match_number"),
              "first_seen": r.get("first_seen"), "start_seconds": r.get("estimated_start_seconds"),
@@ -162,14 +162,21 @@ def review_windows(windows, season, event, url, key):
              "corrected": bool(r.get("manual_correction")), "youtube_link": r.get("youtube_link")}
             for r in rows
         ])
-        selection = st.dataframe(table, use_container_width=True, height=480,
-            key=prefix+"_table_"+table_revision, on_select="rerun", selection_mode="single-row",
-            column_config={"youtube_link": st.column_config.LinkColumn("YouTube")})
+        table.insert(0, "Edit", False)
+        edited_table = st.data_editor(table, use_container_width=True, height=480,
+            key=prefix+"_table_"+table_revision, hide_index=True,
+            disabled=[c for c in table.columns if c != "Edit"],
+            column_config={"Edit": st.column_config.CheckboxColumn("Edit", default=False),
+                           "youtube_link": st.column_config.LinkColumn("YouTube")})
         adding = st.checkbox("Add a new match recording", key=prefix+"_add_"+table_revision)
-        if not adding and not selection.selection.rows:
+        selected_rows = edited_table.index[edited_table["Edit"] == True].tolist()
+        if not adding and len(selected_rows) != 1:
+            if len(selected_rows) > 1:
+                st.warning("Check only one Edit box at a time.")
             st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+"_save")
             return rows
-        selected = -1 if adding else selection.selection.rows[0]
+        selected = -1 if adding else int(selected_rows[0])
+        st.subheader("Add recording" if adding else f"Edit recording {selected+1}")
         row = rows[selected] if selected >= 0 else {}
         revision = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:12]
         form = prefix + str(selected) + revision
