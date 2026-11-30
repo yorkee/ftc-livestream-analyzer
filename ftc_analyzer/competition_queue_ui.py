@@ -1,11 +1,11 @@
 import json
 from pathlib import Path
 import streamlit as st
-from .match_windows_ui import render_match_windows
+from .match_windows_ui import render_match_windows, render_verification
 from .competition_queue import CompetitionQueue, process_job
 
 
-def render_competition_queue(data_dir, interval, max_height):
+def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
     st.caption("Verified recordings queued by the directory. Processing and retries are manual; results remain local.")
     status = st.selectbox("Job status", ["All", "pending", "processing", "completed", "failed"])
@@ -45,6 +45,9 @@ def render_competition_queue(data_dir, interval, max_height):
         try:
             windows = json.loads(path.read_text(encoding="utf-8"))
             render_match_windows(windows, job["video_url"], f"queue_{selected}_{job['attempts']}")
+            if job["status"] == "completed":
+                st.subheader("Verify match windows")
+                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"]}, key=f"queue_verify_{selected}_{job['attempts']}")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             st.warning(f"Could not read candidate match windows: {type(exc).__name__}")
     if job["status"] in ("completed", "failed"):
