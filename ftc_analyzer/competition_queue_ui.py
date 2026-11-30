@@ -20,7 +20,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     if not jobs:
         st.info("No jobs on this page.")
         return
-    fields = ("id", "season_year", "event_code", "event_name", "date_start", "date_end", "video_url", "display_status", "published_recordings",
+    fields = ("id", "display_status", "season_year", "event_code", "event_name", "date_start", "date_end", "video_url", "published_recordings",
               "priority", "attempts", "progress_percent", "lease_expires_at", "last_error")
     st.caption("Select one competition recording from the table.")
     # Reset positional selection when the visible job IDs or ordering change.
