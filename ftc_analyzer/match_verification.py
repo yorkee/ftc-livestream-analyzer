@@ -70,7 +70,9 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
             continue
         row["verification_status"] = "review"
         try:
-            if window.get("window_classification") != "played" or window.get("needs_review") is not False or window.get("countdown_progression") is not True or integer(window["start_estimate_samples"]) < 2:
+            correction = window.get("manual_correction") or {}
+            manual = correction.get("confirmed_played") is True and bool(str(correction.get("reason", "")).strip())
+            if window.get("window_classification") != "played" or window.get("needs_review") is not False or (not manual and (window.get("countdown_progression") is not True or integer(window["start_estimate_samples"]) < 2)):
                 raise ValueError("Insufficient gameplay evidence")
             if window.get("season_year", int(season)) != int(season) or str(window.get("event_code", event_code)).upper() != event_code.upper():
                 raise ValueError("Embedded event metadata mismatch")
@@ -86,7 +88,8 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
                 raise ValueError("Invalid match identity")
             if key[0] == "playoff":
                 row.update(verification_status="ocr_validated",
-                           verification_reason="Playoff OCR evidence passed; official match lookup skipped",
+                           verification_reason="Manually confirmed playoff; official match lookup skipped" if manual else "Playoff OCR evidence passed; official match lookup skipped",
+                           validation_method="manual" if manual else "ocr",
                            youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
                 continue
             matches = index.get(key, [])
