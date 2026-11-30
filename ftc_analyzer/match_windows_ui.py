@@ -141,28 +141,48 @@ def render_rebuild_windows():
         st.error(f"Invalid input: {exc}")
 
 
-def render_verification(username, token):
+def render_verification(username, token, context=None, key="verify"):
     from ftc_analyzer.match_verification import fetch_official_matches, verify_windows, video_id
     st.caption("Read-only validation: official FIRST qualification verification and OCR-only playoff validation. No OCR or database writes.")
-    upload = st.file_uploader("Upload V3 windows.json", type=["json"], key="verify_windows")
-    season = st.number_input("Verification season", min_value=2023, max_value=2035, value=2026)
-    event = st.text_input("Verification FIRST event code").strip().upper()
-    url = st.text_input("Expected original YouTube URL", key="verify_video").strip()
-    if not upload:
-        return
-    identity = hashlib.sha256(upload.getvalue() + repr((season,event,url,username,"playoff_ocr_v1")).encode()).hexdigest()
-    if st.button("Verify against FIRST", disabled=not (event and url and username and token)):
-        st.session_state.pop("verification_report", None)
-        try:
+    try:
+        if context is not None:
+            windows = context["windows"]
+            season, event, url = context["season"], context["event"], context["url"]
+            st.caption(f"Current OCR results: {len(windows)} windows · {season} · {event or 'Missing event code'}")
+            st.write(url or "Missing YouTube URL")
+        else:
+            upload = st.file_uploader("Upload V3 windows.json", type=["json"], key=key + "_file")
+            if upload is None:
+                return
             windows = load_rows(upload, {"match_number", "match_phase", "eligible_for_verification"})
+            identity_seed = hashlib.sha256(upload.getvalue()).hexdigest()[:20]
+            def unique(field, default):
+                values = {row[field] for row in windows if row.get(field) is not None and row.get(field) != ""}
+                return next(iter(values)) if len(values) == 1 else default
+            urls = {clean_video_url(row["youtube_link"]) for row in windows if row.get("youtube_link")}
+            suffix = key + "_" + identity_seed
+            season = st.number_input("Verification season", min_value=2023, max_value=2035, value=int(unique("season_year", 2026)), key=suffix + "_season")
+            event = st.text_input("Verification FIRST event code", value=str(unique("event_code", "")), key=suffix + "_event")
+            url = st.text_input("Expected original YouTube URL", value=next(iter(urls)) if len(urls) == 1 else "", key=suffix + "_url")
+        event, url = event.strip().upper(), url.strip()
+        if not windows:
+            return
+        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"playoff_ocr_v1")).encode()).hexdigest()
+    except (ValueError, TypeError, KeyError) as exc:
+        st.error(f"Invalid verification input: {exc}")
+        return
+    report_key = key + "_report"
+    if st.button("Verify against FIRST", disabled=not (event and url and username and token), key=key + "_run"):
+        st.session_state.pop(report_key, None)
+        try:
             v = video_id(url)
             with st.spinner("Retrieving official FIRST results..."):
                 official = fetch_official_matches(season, event, username, token)
                 report = verify_windows(windows, official, season, event, v)
-            st.session_state["verification_report"] = (identity, report)
+            st.session_state[report_key] = (identity, report)
         except Exception as exc:
             st.error(f"Verification failed: {exc}")
-    saved = st.session_state.get("verification_report")
+    saved = st.session_state.get(report_key)
     if saved and saved[0] == identity:
         report = saved[1]
         counts = Counter(r["verification_status"] for r in report)
@@ -171,7 +191,7 @@ def render_verification(username, token):
         st.dataframe(pd.DataFrame(report), use_container_width=True,
                      column_config={"youtube_link": st.column_config.LinkColumn("YouTube link")})
         st.download_button("Download verification report", json.dumps(report, indent=2),
-                           file_name="verification_report.json", mime="application/json")
+                           file_name="verification_report.json", mime="application/json", key=key + "_download")
         st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
 
 
