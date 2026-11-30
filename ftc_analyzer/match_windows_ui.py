@@ -141,7 +141,7 @@ def render_rebuild_windows():
         st.error(f"Invalid input: {exc}")
 
 
-def review_windows(windows, season, event, url, key):
+def review_windows(windows, season, event, url, key, report=None):
     from copy import deepcopy
     from ftc_analyzer.match_verification import video_id
     identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url)).encode()).hexdigest()[:20]
@@ -150,7 +150,7 @@ def review_windows(windows, season, event, url, key):
     if state not in st.session_state:
         st.session_state[state] = deepcopy(windows)
     rows = st.session_state[state]
-    with st.expander("Manual Review & Correction"):
+    with st.expander("Manual Review & Correction" if report is None else "Correct verification results", expanded=report is not None):
         st.caption("Confirm playback yourself before marking a recording played. Original OCR evidence is preserved.")
         table_revision = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
         st.caption("Check the Edit box beside one recording to open its correction form below.")
@@ -162,24 +162,29 @@ def review_windows(windows, season, event, url, key):
              "corrected": bool(r.get("manual_correction")), "youtube_link": r.get("youtube_link")}
             for r in rows
         ])
+        if report is not None:
+            table["status"] = [r.get("verification_status") for r in report]
+            table["reason"] = [r.get("verification_reason") for r in report]
+            table["official_teams"] = [", ".join(map(str, r.get("official_teams") or [])) for r in report]
+            table = table[["phase", "match", "status", "reason", "teams", "official_teams", "start_seconds", "classification", "corrected", "first_seen", "youtube_link"]]
         table.insert(0, "Edit", False)
         edited_table = st.data_editor(table, use_container_width=True, height=480,
-            key=prefix+"_table_"+table_revision, hide_index=True,
+            key=prefix+("_verified" if report is not None else "")+"_table_"+table_revision, hide_index=True,
             disabled=[c for c in table.columns if c != "Edit"],
             column_config={"Edit": st.column_config.CheckboxColumn("Edit", default=False),
                            "youtube_link": st.column_config.LinkColumn("YouTube")})
-        adding = st.checkbox("Add a new match recording", key=prefix+"_add_"+table_revision)
+        adding = st.checkbox("Add a new match recording", key=prefix+("_verified" if report is not None else "")+"_add_"+table_revision)
         selected_rows = edited_table.index[edited_table["Edit"] == True].tolist()
         if not adding and len(selected_rows) != 1:
             if len(selected_rows) > 1:
                 st.warning("Check only one Edit box at a time.")
-            st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+"_save")
+            st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+("_verified" if report is not None else "")+"_save")
             return rows
         selected = -1 if adding else int(selected_rows[0])
         st.subheader("Add recording" if adding else f"Edit recording {selected+1}")
         row = rows[selected] if selected >= 0 else {}
         revision = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:12]
-        form = prefix + str(selected) + revision
+        form = prefix + ("_verified" if report is not None else "") + str(selected) + revision
         with st.form(form):
             number = st.number_input("Match number", min_value=1, value=max(1,int(row.get("match_number") or 1)))
             phases = ["qualification", "playoff"]
@@ -231,7 +236,7 @@ def review_windows(windows, season, event, url, key):
             else:
                 rows[selected] = deepcopy(original)
             st.rerun()
-        st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+"_save")
+        st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+("_verified" if report is not None else "")+"_save")
     return rows
 
 
@@ -324,7 +329,8 @@ def render_verification(username, token, context=None, key="verify"):
             base = clean_video_url(url)
             sep = "&" if "?" in base else "?"
             windows = [{**row, "youtube_link": row.get("youtube_link") or f"{base}{sep}t={int(row.get('estimated_start_seconds') or row.get('first_seen_seconds') or 0)}s"} for row in windows]
-        windows = review_windows(windows, season, event, url, key)
+        source_windows = windows
+        windows = review_windows(source_windows, season, event, url, key)
         identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v1")).encode()).hexdigest()
     except (ValueError, TypeError, KeyError) as exc:
         st.error(f"Invalid verification input: {exc}")
@@ -346,8 +352,8 @@ def render_verification(username, token, context=None, key="verify"):
         counts = Counter(r["verification_status"] for r in report)
         for col, status in zip(st.columns(4), ("verified", "ocr_validated", "review", "excluded")):
             col.metric(status.replace("_", " ").title(), counts[status])
-        st.dataframe(pd.DataFrame(report), use_container_width=True,
-                     column_config={"youtube_link": st.column_config.LinkColumn("YouTube link")})
+        review_windows(source_windows, season, event, url, key, report=report)
+        st.caption("After applying a correction, press Verify against FIRST again to refresh the results.")
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json", key=key + "_download")
         st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
