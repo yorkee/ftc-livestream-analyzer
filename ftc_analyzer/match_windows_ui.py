@@ -152,8 +152,24 @@ def review_windows(windows, season, event, url, key):
     rows = st.session_state[state]
     with st.expander("Manual Review & Correction"):
         st.caption("Confirm playback yourself before marking a recording played. Original OCR evidence is preserved.")
-        options = list(range(len(rows))) + [-1]
-        selected = st.selectbox("Recording", options, format_func=lambda i: "Add match recording" if i == -1 else f"{i+1}: {rows[i].get('match_phase')} {rows[i].get('match_number')} · {rows[i].get('first_seen')} · {rows[i].get('window_classification')}", key=prefix+"_select")
+        table_revision = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
+        st.caption("Click a recording row to edit it below. Sort columns to find a match.")
+        table = pd.DataFrame([
+            {"phase": r.get("match_phase"), "match": r.get("match_number"),
+             "first_seen": r.get("first_seen"), "start_seconds": r.get("estimated_start_seconds"),
+             "teams": ", ".join(map(str, r.get("team_numbers_seen") or [])),
+             "classification": r.get("window_classification"),
+             "corrected": bool(r.get("manual_correction")), "youtube_link": r.get("youtube_link")}
+            for r in rows
+        ])
+        selection = st.dataframe(table, use_container_width=True, height=480,
+            key=prefix+"_table_"+table_revision, on_select="rerun", selection_mode="single-row",
+            column_config={"youtube_link": st.column_config.LinkColumn("YouTube")})
+        adding = st.checkbox("Add a new match recording", key=prefix+"_add_"+table_revision)
+        if not adding and not selection.selection.rows:
+            st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+"_save")
+            return rows
+        selected = -1 if adding else selection.selection.rows[0]
         row = rows[selected] if selected >= 0 else {}
         revision = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:12]
         form = prefix + str(selected) + revision
@@ -208,7 +224,6 @@ def review_windows(windows, season, event, url, key):
             else:
                 rows[selected] = deepcopy(original)
             st.rerun()
-        st.dataframe(pd.DataFrame([{k:r.get(k) for k in ("match_phase","match_number","estimated_start_seconds","team_numbers_seen","window_classification","youtube_link")} | {"corrected":bool(r.get("manual_correction"))} for r in rows]), use_container_width=True, column_config={"youtube_link":st.column_config.LinkColumn("YouTube")})
         st.download_button("Save corrected windows.json", json.dumps(rows, indent=2), file_name="corrected_windows.json", mime="application/json", key=prefix+"_save")
     return rows
 
