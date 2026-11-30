@@ -47,7 +47,7 @@ with st.sidebar:
 from ftc_analyzer.competition_queue_ui import render_competition_queue
 from ftc_analyzer.match_windows_ui import render_match_windows, render_windows_import, render_verification
 
-manual_tab, queue_tab, viewer_tab = st.tabs(["Manual Analyzer", "Competition Queue", "Match Windows Viewer"])
+queue_tab, viewer_tab, manual_tab = st.tabs(["Competition Queue", "Match Windows Viewer", "Manual Analyzer"])
 with viewer_tab:
     render_windows_import(first_username, first_token)
 with queue_tab:
