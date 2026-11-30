@@ -7,8 +7,8 @@ from .competition_queue import CompetitionQueue, process_job
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
-    st.caption("Verified recordings queued by the directory. Processing and retries are manual; results remain local.")
-    status = st.selectbox("Job status", ["All", "pending", "processing", "completed", "failed"])
+    st.caption("Verified recordings queued by the directory. Processing, validation and publication are manual. Published means at least one recording exists in Supabase.")
+    status = st.selectbox("Job status", ["All", "pending", "completed", "published", "processing", "failed"])
     page = st.number_input("Queue page", min_value=1, value=1, step=1)
     st.button("Refresh queue")
     try:
@@ -20,7 +20,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     if not jobs:
         st.info("No jobs on this page.")
         return
-    fields = ("id", "season_year", "event_code", "event_name", "date_start", "date_end", "video_url", "status",
+    fields = ("id", "season_year", "event_code", "event_name", "date_start", "date_end", "video_url", "display_status", "published_recordings",
               "priority", "attempts", "progress_percent", "lease_expires_at", "last_error")
     st.caption("Select one competition recording from the table.")
     # Reset positional selection when the visible job IDs or ordering change.
@@ -28,12 +28,13 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     selection = st.dataframe([{k: job.get(k) for k in fields} for job in jobs],
                  use_container_width=True, key=table_key, on_select="rerun",
                  selection_mode="single-row",
-                 column_config={"date_start": "Event start", "date_end": "Event end"})
+                 column_config={"date_start": "Event start", "date_end": "Event end", "display_status": "Status", "published_recordings": "Published recordings"})
     if not selection.selection.rows:
         return
     job = jobs[selection.selection.rows[0]]
     selected = job["id"]
     st.write(f"Selected: #{selected} · {job['event_name']}")
+    st.caption(f"Status: {job['display_status']} · {job['published_recordings']} published recordings")
     if job.get("result_summary"):
         st.json(job["result_summary"])
     def show_results():
