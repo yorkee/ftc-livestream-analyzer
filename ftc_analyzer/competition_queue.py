@@ -34,9 +34,22 @@ class CompetitionQueue:
     def list_jobs(self, status=None, limit=200, offset=0):
         params = {"select": "*", "order": "priority.desc,created_at.asc,id.asc",
                   "limit": limit, "offset": offset}
-        if status:
-            params["status"] = "eq." + status
-        rows = self._request("GET", params)
+        if status in ("completed", "published"):
+            params.update(status="eq.completed", offset=0, limit=200)
+            rows = []
+            while True:
+                batch = self._request("GET", params)
+                self._publication_counts(batch)
+                rows.extend(r for r in batch if r["display_status"] == status)
+                if len(batch) < 200 or len(rows) >= offset + limit:
+                    break
+                params["offset"] += len(batch)
+            rows = rows[offset:offset + limit]
+        else:
+            if status:
+                params["status"] = "eq." + status
+            rows = self._request("GET", params)
+            self._publication_counts(rows)
         events = {}
         for year in {row["season_year"] for row in rows}:
             codes = sorted({row["event_code"] for row in rows if row["season_year"] == year})
@@ -55,6 +68,28 @@ class CompetitionQueue:
             row["date_start"] = event.get("date_start")
             row["date_end"] = event.get("date_end")
         return rows
+
+    def _publication_counts(self, rows):
+        for row in rows:
+            row["published_recordings"] = 0
+            row["display_status"] = row["status"]
+            if row["status"] != "completed" or not row.get("youtube_video_id"):
+                continue
+            response = requests.get(self.url.rsplit("/", 1)[0] + "/ftc_match_videos",
+                params={"select": "match_id,ftc_matches!inner(id)",
+                        "youtube_video_id": "eq." + row["youtube_video_id"],
+                        "ftc_matches.season_year": f"eq.{row['season_year']}",
+                        "ftc_matches.event_code": "eq." + row["event_code"],
+                        "limit": 1},
+                headers={**self.headers, "Prefer": "count=exact"}, timeout=30)
+            if not response.ok:
+                raise RuntimeError(f"Publication status API returned HTTP {response.status_code}")
+            total = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
+            if not total.isdigit():
+                raise RuntimeError("Publication status count unavailable")
+            row["published_recordings"] = int(total)
+            if int(total):
+                row["display_status"] = "published"
 
     def _patch(self, filters, values):
         rows = self._request("PATCH", filters, {**values, "updated_at": now().isoformat()})
