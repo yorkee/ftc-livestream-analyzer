@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import streamlit as st
 from .match_windows_ui import render_match_windows, render_verification
-from .competition_queue import CompetitionQueue, process_job
+from .competition_queue import CompetitionQueue, process_job, process_batch
 
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
@@ -17,6 +17,27 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     except Exception as exc:
         st.warning(str(exc))
         return
+    if "queue_batch_outcomes" in st.session_state:
+        st.subheader("Last batch outcomes")
+        st.dataframe(st.session_state["queue_batch_outcomes"], use_container_width=True)
+    confirmed = st.checkbox("Confirm sequential processing of all pending recordings")
+    if st.button("Process all pending jobs", disabled=not confirmed):
+        try:
+            pending = []
+            offset = 0
+            while True:
+                chunk = queue.list_jobs("pending", limit=200, offset=offset)
+                pending.extend(chunk)
+                if len(chunk) < 200:
+                    break
+                offset += len(chunk)
+            bar = st.progress(0, text="Starting batch")
+            def batch_progress(job, percent, message):
+                bar.progress(percent, text=f"#{job['id']} {job['event_code']}: {message}")
+            st.session_state["queue_batch_outcomes"] = process_batch(queue, pending, data_dir, int(interval), int(max_height), batch_progress)
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Batch setup failed: {exc}")
     if not jobs:
         st.info("No jobs on this page.")
         return
@@ -39,6 +60,14 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         st.json(job["result_summary"])
     def show_results():
         folder = Path(data_dir) / "competition_queue" / str(selected) / str(job["attempts"]) / "ocr"
+        base = Path(data_dir) / "competition_queue" / str(selected)
+        candidates = [base / str(n) / "ocr" for n in range(int(job["attempts"]), 0, -1)]
+        available = [p for p in candidates if (p / "windows.json").is_file() or (p / "results.json").is_file()]
+        if available:
+            folder = st.selectbox("Saved attempt", available, format_func=lambda p: p.parent.name, key=f"artifact_attempt_{selected}")
+        raw = folder / "results.json"
+        if raw.is_file():
+            st.download_button("Download saved OCR results", raw.read_bytes(), file_name="results.json", mime="application/json", key=f"raw_{selected}")
         path = folder / "windows.json"
         if not path.is_file():
             st.info("Candidate match results are not available on this computer.")
@@ -46,9 +75,10 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         try:
             windows = json.loads(path.read_text(encoding="utf-8"))
             render_match_windows(windows, job["video_url"], f"queue_{selected}_{job['attempts']}")
-            if job["status"] == "completed":
+            st.download_button("Download saved windows", path.read_bytes(), file_name="windows.json", mime="application/json", key=f"windows_{selected}")
+            if job["status"] in ("completed", "failed"):
                 st.subheader("Verify match windows")
-                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"]}, key=f"queue_verify_{selected}_{job['attempts']}")
+                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"]}, key=f"queue_verify_{selected}_{folder.parent.name}")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             st.warning(f"Could not read candidate match windows: {type(exc).__name__}")
     if job["status"] in ("completed", "failed"):
