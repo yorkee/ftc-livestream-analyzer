@@ -43,16 +43,29 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         return
     fields = ("id", "display_status", "season_year", "event_code", "event_name", "date_start", "date_end", "video_url", "published_recordings",
               "priority", "attempts", "progress_percent", "lease_expires_at", "last_error")
-    st.caption("Select one competition recording from the table.")
+    st.caption("Select one or more competition recordings from the table.")
     # Reset positional selection when the visible job IDs or ordering change.
     table_key = "queue_table_" + "_".join(str(j["id"]) for j in jobs)
     selection = st.dataframe([{k: job.get(k) for k in fields} for job in jobs],
                  use_container_width=True, key=table_key, on_select="rerun",
-                 selection_mode="single-row",
+                 selection_mode="multi-row",
                  column_config={"date_start": "Event start", "date_end": "Event end", "display_status": "Status", "published_recordings": "Published recordings"})
     if not selection.selection.rows:
         return
-    job = jobs[selection.selection.rows[0]]
+    selected_rows = [jobs[i] for i in sorted(selection.selection.rows)]
+    if len(selected_rows) > 1:
+        eligible = [j for j in selected_rows if j["status"] == "pending" and j["attempts"] < 5]
+        st.caption(f"{len(selected_rows)} selected; {len(eligible)} eligible for processing.")
+        confirm_batch = st.checkbox("Confirm processing selected recordings", key="confirm_selected_batch")
+        if st.button(f"Process selected jobs ({len(eligible)})", disabled=not confirm_batch or not eligible):
+            bar = st.progress(0, text="Starting selected batch")
+            def selected_progress(job, percent, message):
+                bar.progress(percent, text=f"#{job['id']} {job['event_code']}: {message}")
+            st.session_state["queue_batch_outcomes"] = process_batch(queue, selected_rows, data_dir, int(interval), int(max_height), selected_progress)
+            st.rerun()
+        st.info("Select exactly one recording to inspect saved results or retry it manually.")
+        return
+    job = selected_rows[0]
     selected = job["id"]
     st.write(f"Selected: #{selected} · {job['event_name']}")
     st.caption(f"Status: {job['display_status']} · {job['published_recordings']} published recordings")
