@@ -23,6 +23,19 @@ def prepare_report(report):
             raise ValueError("Inconsistent verification evidence")
     return {"p_season_year": season, "p_event_code": event, "p_youtube_video_id": video, "p_windows": rows}
 
+
+def publication_error(response):
+    """Explain recording registration failures without changing database state."""
+    try:
+        detail = str(response.json().get("message", ""))[:500]
+    except (ValueError, AttributeError):
+        detail = ""
+    if detail == "Unverified event video":
+        detail += (" — the recording must be registered for this season/event, "
+                   "verified, and classified as competition. Unknown recordings "
+                   "require classification; practice recordings require manual review.")
+    return f"Publication API HTTP {response.status_code}: {detail}"
+
 class Publisher:
     def __init__(self, url=None, key=None):
         url = url or os.getenv("SUPABASE_URL")
@@ -39,12 +52,7 @@ class Publisher:
         payload.update(p_dry_run=dry_run, p_processing_job_id=processing_job_id)
         response = requests.post(self.url, json=payload, headers=self.headers, timeout=90)
         if not response.ok:
-            try:
-                error = response.json()
-                detail = str(error.get("message", ""))[:500]
-            except (ValueError, AttributeError):
-                detail = ""
-            raise RuntimeError(f"Publication HTTP {response.status_code}: {detail}")
+            raise RuntimeError(publication_error(response))
         result = response.json()
         if not isinstance(result, dict) or result.get("dry_run") is not dry_run or not isinstance(result.get("results"), list):
             raise RuntimeError("Unexpected publication response; run preview before retrying")

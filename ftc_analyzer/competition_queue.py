@@ -149,10 +149,10 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
     import pytesseract
     from .video_ocr import download_video, extract_frames, run_ocr, build_observed_match_windows, save_ocr_results, OCR_VERSION
     video_id = selected.get("youtube_video_id") or ""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-        raise ValueError("Job needs a valid normalized YouTube ID.")
     job = queue.claim(selected)
     try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            raise ValueError("Job needs a valid normalized YouTube ID.")
         base = Path(data_dir).resolve() / "competition_queue" / str(job["id"])
         root = base / str(job["attempts"])
         cache = base / f"cache_v1_{video_id}_{interval}_{max_height}"
@@ -188,6 +188,7 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         consecutive_errors = 0
         def snapshot():
             atomic(checkpoint, rows)
+            atomic(root / "ocr/results.json", rows)
             windows = build_observed_match_windows(rows, interval)
             for w in windows:
                 offset = w.get("start_offset_seconds")
@@ -235,7 +236,7 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
             else:
                 notify(45 + int(50 * len(rows) / len(frames)), f"OCR frame {len(rows)}/{len(frames)}")
         windows, stats = snapshot()
-        save_ocr_results(rows, root / "ocr/results.json", root / "ocr/results.csv")
+        save_ocr_results(rows, root / "ocr/results_export.json", root / "ocr/results.csv")
         summary = {"frames": len(frames), "ocr_rows": len(rows), "candidate_windows": len(windows),
                    "failed_frames": stats["failed"], "frames_with_ocr_errors": stats["frames_with_ocr_errors"], "ocr_version": OCR_VERSION, "artifact_dir": str(root / "ocr"),
                    "published": False, "interval_seconds": interval, "max_height": max_height}
@@ -249,3 +250,27 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         except Exception:
             traceback.print_exc()
         raise
+
+
+def process_batch(queue, jobs, data_dir, interval=10, max_height=720,
+                  notify=lambda job, p, message: None, processor=process_job):
+    """Process a fixed snapshot once; isolate failures and retain local artifacts."""
+    outcomes = []
+    seen = set()
+    for job in jobs:
+        if job["id"] in seen:
+            continue
+        seen.add(job["id"])
+        outcome = {"id": job["id"], "event_code": job.get("event_code")}
+        if job["status"] != "pending" or job["attempts"] >= 5:
+            outcomes.append({**outcome, "status": "skipped"})
+            continue
+        try:
+            summary = processor(queue, job, data_dir, interval, max_height,
+                                lambda p, message: notify(job, p, message))
+            outcomes.append({**outcome, "status": "completed", "summary": summary})
+        except QueueConflict as exc:
+            outcomes.append({**outcome, "status": "skipped", "error": str(exc)})
+        except Exception as exc:
+            outcomes.append({**outcome, "status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+    return outcomes
