@@ -120,7 +120,7 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
             v = video_id(row.get("youtube_link"))
             if v != expected_video_id or row.get("youtube_video_id", v) != v:
                 return None
-            if str(row.get("event_code", event_code)).upper() != event_code.upper():
+            if row.get("season_year") != int(season) or str(row.get("event_code", event_code)).upper() != event_code.upper():
                 return None
             return (v, phase(row.get("match_phase")), integer(row["match_number"]),
                     integer(row["estimated_start_seconds"]), teams)
@@ -132,9 +132,9 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
         if keys[i] is not None and row["verification_status"] in ("verified", "ocr_validated"):
             groups[keys[i]].append(i)
     for key, indices in groups.items():
-        canonical = indices[0]
+        canonical = next((i for i in indices if report[i].get("manual_correction")), indices[0])
         for i, row in enumerate(report):
-            if i != canonical and keys[i] == key and not row.get("manual_correction"):
+            if i != canonical and keys[i] == key:
                 row.update(verification_status="duplicate",
                            verification_reason=f"Same match, teams and timestamp as row {canonical + 1}",
                            duplicate_of_row=canonical + 1)
