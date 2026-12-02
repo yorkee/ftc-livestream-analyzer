@@ -1,6 +1,6 @@
 """Verify OCR occurrences against official FIRST match results."""
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from urllib.parse import urlsplit, parse_qs
 import requests
 from ftc_analyzer.first_api import BASE_URL
@@ -110,10 +110,41 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
                        youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
         except (ValueError, TypeError, KeyError) as exc:
             row["verification_reason"] = str(exc)
-    # Preserve separate plays; exact duplicate occurrences require review.
-    counts = Counter((r["youtube_video_id"], r.get("match_phase"), r.get("match_number"), r.get("estimated_start_seconds"))
-                     for r in report if r["verification_status"] in ("verified", "ocr_validated"))
-    for r in report:
-        if r["verification_status"] in ("verified", "ocr_validated") and counts[(r["youtube_video_id"], r.get("match_phase"), r.get("match_number"), r.get("estimated_start_seconds"))] > 1:
-            r.update(verification_status="review", verification_reason="Duplicate occurrence")
+    # Only validated occurrences can establish a canonical recording.
+    groups = defaultdict(list)
+    def signature(row):
+        try:
+            teams = tuple(sorted(integer(t) for t in row["team_numbers_seen"]))
+            if len(teams) != 4 or len(set(teams)) != 4 or min(teams) <= 0:
+                return None
+            v = video_id(row.get("youtube_link"))
+            if v != expected_video_id or row.get("youtube_video_id", v) != v:
+                return None
+            if str(row.get("event_code", event_code)).upper() != event_code.upper():
+                return None
+            return (v, phase(row.get("match_phase")), integer(row["match_number"]),
+                    integer(row["estimated_start_seconds"]), teams)
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    keys = [signature(row) for row in report]
+    for i, row in enumerate(report):
+        if keys[i] is not None and row["verification_status"] in ("verified", "ocr_validated"):
+            groups[keys[i]].append(i)
+    for key, indices in groups.items():
+        canonical = indices[0]
+        for i, row in enumerate(report):
+            if i != canonical and keys[i] == key and not row.get("manual_correction"):
+                row.update(verification_status="duplicate",
+                           verification_reason=f"Same match, teams and timestamp as row {canonical + 1}",
+                           duplicate_of_row=canonical + 1)
+        if len(indices) > 1:
+            for i in range(indices[0] + 1, indices[-1]):
+                row = report[i]
+                other = keys[i]
+                if (other is not None and other[:4] == key[:4] and other != key
+                        and row["verification_status"] == "review"
+                        and not row.get("manual_correction")):
+                    row.update(verification_status="suspected_invalid",
+                               verification_reason="Conflicting OCR teams between identical validated occurrences")
     return report
