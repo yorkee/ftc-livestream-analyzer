@@ -44,6 +44,8 @@ def video_id(url):
         raise ValueError("Expected HTTPS YouTube link")
     if p.hostname in ("youtube.com", "www.youtube.com", "m.youtube.com") and p.path == "/watch":
         v = parse_qs(p.query).get("v", [""])[0]
+    elif p.hostname in ("youtube.com", "www.youtube.com", "m.youtube.com") and re.fullmatch(r"/(?:live|shorts)/[A-Za-z0-9_-]{11}/?", p.path):
+        v = p.path.strip("/").split("/")[1]
     elif p.hostname == "youtu.be":
         v = p.path.strip("/")
     else:
