@@ -47,7 +47,11 @@ with st.sidebar:
 from ftc_analyzer.competition_queue_ui import render_competition_queue
 from ftc_analyzer.match_windows_ui import render_match_windows, render_windows_import, render_verification
 
-queue_tab, viewer_tab, manual_tab = st.tabs(["Competition Queue", "Match Windows Viewer", "Manual Analyzer"])
+from ftc_analyzer.single_clip_ui import render_single_clip
+
+queue_tab, viewer_tab, manual_tab, clip_tab = st.tabs(["Competition Queue", "Match Windows Viewer", "Manual Analyzer", "Single Match Clip"])
+with clip_tab:
+    render_single_clip(DATA_DIR, max_height, first_username, first_token)
 with viewer_tab:
     render_windows_import(first_username, first_token)
 with queue_tab:
