@@ -1,10 +1,12 @@
 """Single-match clip helpers; OCR is evidence, never official match data."""
 import re
+import json
+import cv2
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from ftc_analyzer.video_ocr import download_video, extract_frames, run_ocr
+from ftc_analyzer.video_ocr import download_video, extract_frames, run_ocr, format_timestamp
 
 
 def parse_clip_url(url):
@@ -42,13 +44,42 @@ def canonical_url(video, seconds=0):
 def process_clip(video, data_dir, interval=5, max_height=720):
     # Separate cache from livestream processing so cleanup cannot remove its files.
     root = Path(data_dir) / "single_clips" / video
-    downloads = root / "videos"
-    downloads.mkdir(parents=True, exist_ok=True)
-    path = download_video(canonical_url(video), video, downloads, max_height, 0, None)
-    frames = extract_frames(path, root / f"frames_{interval}s_{max_height}p", interval)
+    frame_dir = root / f"frames_{interval}s_{max_height}p"
+    manifest = frame_dir / "complete.json"
+    frames = []
+    try:
+        cached = json.loads(manifest.read_text())
+        files = sorted(frame_dir.glob("frame_*.jpg"))
+        if cached == {"video": video, "interval": interval, "max_height": max_height,
+                      "count": len(files)} and files:
+            for index, path in enumerate(files):
+                if path.name != f"frame_{index:08d}.jpg":
+                    raise ValueError("Incomplete frame sequence")
+                image = cv2.imread(str(path))
+                if image is None:
+                    raise ValueError("Unreadable cached frame")
+                height, width = image.shape[:2]
+                frames.append({"frame_index": index, "timestamp_seconds": index * interval,
+                               "timestamp": format_timestamp(index * interval),
+                               "frame_path": str(path), "width": width, "height": height})
+    except (OSError, ValueError, TypeError):
+        frames = []
     if not frames:
-        raise RuntimeError("No frames captured")
-    Path(path).unlink(missing_ok=True)
+        manifest.unlink(missing_ok=True)
+        downloads = root / "videos"
+        downloads.mkdir(parents=True, exist_ok=True)
+        path = download_video(canonical_url(video), video, downloads, max_height, 0, None)
+        frames = extract_frames(path, frame_dir, interval)
+        if not frames:
+            raise RuntimeError("No frames captured")
+        files = sorted(frame_dir.glob("frame_*.jpg"))
+        if len(files) != len(frames):
+            raise RuntimeError("Some captured frames are unreadable")
+        temporary = manifest.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"video": video, "interval": interval,
+                                         "max_height": max_height, "count": len(frames)}))
+        temporary.replace(manifest)
+        Path(path).unlink(missing_ok=True)
     return run_ocr(frames, enable_schedule=False)
 
 
