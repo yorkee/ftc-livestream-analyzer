@@ -1,11 +1,16 @@
 import streamlit as st
-from ftc_analyzer.first_api import fetch_event_schedule
+from ftc_analyzer.single_clip_publication import fetch_completed_matches, official_payload, publish_clip
 from ftc_analyzer.single_clip import parse_clip_url, canonical_url, process_clip, observed_teams
 
 
 def render_single_clip(data_dir, max_height, username, token):
     st.subheader("Single Match Clip")
     st.caption("OCR is optional. Select the official FIRST match even when no scoreboard is visible.")
+    if st.session_state.pop("clip_reset", False):
+        for key in ("clip_url", "clip_evidence", "clip_preview_result"):
+            st.session_state.pop(key, None)
+    if "clip_published" in st.session_state:
+        st.success(f"Previous publication: {st.session_state.pop('clip_published')}")
     url = st.text_input("YouTube clip URL", key="clip_url")
     if not url:
         return
@@ -37,7 +42,7 @@ def render_single_clip(data_dir, max_height, username, token):
     if st.button("Load official matches", disabled=not (event and username and token), key="clip_load"):
         st.session_state.pop("clip_schedule", None)
         try:
-            matches = fetch_event_schedule(int(season), event, level, username, token)
+            matches = fetch_completed_matches(int(season), event, level, username, token)
             st.session_state.clip_schedule = (context, matches)
         except Exception as exc:
             st.error(str(exc))
@@ -56,7 +61,7 @@ def render_single_clip(data_dir, max_height, username, token):
     order = sorted(range(len(matches)), key=lambda i: -score(matches[i]))
     selected = st.selectbox("Official match", order, index=None,
         format_func=lambda i: f"{matches[i].get('description', '')} #{matches[i].get('matchNumber')} | series {matches[i].get('series', '')} | OCR agreement {score(matches[i])}/4",
-        key=f"clip_match_{season}_{event}_{level}")
+        key=f"clip_match_{video}_{season}_{event}_{level}")
     if selected is None:
         return
     match = matches[selected]
@@ -66,4 +71,45 @@ def render_single_clip(data_dir, max_height, username, token):
         st.warning("OCR differs from the selected official match. Review the video before publishing.")
     start = st.number_input("Video start (seconds)", min_value=0, value=initial_start, key=f"clip_start_{video}_{initial_start}")
     st.video(canonical_url(video), start_time=int(start))
-    st.caption("Publication is not enabled yet; official match result validation and transactional publication are pending.")
+    try:
+        official = official_payload(match)
+    except (ValueError, KeyError, TypeError) as exc:
+        st.error(f"Invalid official result: {exc}")
+        return
+    st.write(f"Official score: Red {official['score_red']} – Blue {official['score_blue']}")
+    signature = (context, video, int(start), official)
+    if st.button("Preview publication", key="clip_preview"):
+        st.session_state.pop("clip_preview_result", None)
+        try:
+            result = publish_clip(season, event, level, video, start, match)
+            st.session_state.clip_preview_result = (signature, result)
+        except Exception as exc:
+            st.error(str(exc))
+    preview = st.session_state.get("clip_preview_result")
+    if not preview or preview[0] != signature:
+        return
+    st.write(preview[1])
+    if preview[1].get("action") != "insert":
+        st.info("No new recording to publish.")
+        return
+    def reset_clip():
+        for key in ("clip_url", "clip_evidence", "clip_preview_result"):
+            st.session_state.pop(key, None)
+    left, right = st.columns(2)
+    publish = left.button("Publish", key="clip_publish")
+    another = right.button("Publish & Add Another", key="clip_publish_another")
+    if publish or another:
+        try:
+            fresh = fetch_completed_matches(int(season), event, level, username, token)
+            candidates = [m for m in fresh if official_payload(m) == official]
+            if len(candidates) != 1:
+                raise ValueError("Official match changed or is ambiguous; reload matches.")
+            result = publish_clip(season, event, level, video, start, candidates[0], dry_run=False)
+            st.session_state.pop("clip_preview_result", None)
+            st.success(f"Publication result: {result}")
+            if another:
+                st.session_state.clip_published = result
+                st.session_state.clip_reset = True
+                st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
