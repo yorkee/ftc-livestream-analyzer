@@ -74,8 +74,6 @@ def main():
     delay = a.delay if a.delay is not None else (0 if a.simulate_live else 300)
     if delay < 0 or a.interval <= 0 or a.start < 0 or (a.duration is not None and a.duration <= 0):
         p.error("Invalid timing parameters")
-    if a.start and not a.simulate_live:
-        p.error("--start requires --simulate-live")
     for tool in ("yt-dlp", "ffmpeg"):
         if not shutil.which(tool):
             p.error(f"{tool} not found on PATH")
@@ -280,7 +278,7 @@ def main():
                     input_args = ["-i", "pipe:0"]
                 decoder = subprocess.Popen(
                     ["ffmpeg", "-hide_banner", "-nostdin"] + input_args +
-                    ["-vf", f"fps=1/{a.interval},showinfo", "-q:v", "2"] +
+                    ["-vf", (f"select=gte(t\\,{a.start})," if a.start and not a.simulate_live else "") + f"fps=1/{a.interval},showinfo", "-q:v", "2"] +
                     (["-t", str(a.duration)] if a.duration else []) +
                     ["-atomic_writing", "1", str(run / "frame_%08d.jpg")],
                     stdin=source.stdout if source else subprocess.DEVNULL,
@@ -324,7 +322,7 @@ def main():
                             "frame_path": str(run / f"frame_{index+1:08d}.jpg"),
                             "decoder_pts_seconds": pts,
                             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
-                            "timestamp_seconds": a.start + pts,
+                            "timestamp_seconds": (a.start if a.simulate_live else 0) + pts,
                             "video_origin_verified": False})
                     deliver()
                 code = decoder.wait()
