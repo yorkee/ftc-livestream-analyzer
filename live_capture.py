@@ -50,6 +50,7 @@ def main():
     p.add_argument("url")
     p.add_argument("--simulate-live", action="store_true")
     p.add_argument("--start", type=int, default=0)
+    p.add_argument("--offset", type=int, help="Seek to live DASH fragment")
     p.add_argument("--duration", type=int)
     p.add_argument("--delay", type=int)
     p.add_argument("--interval", type=int, default=5)
@@ -60,6 +61,8 @@ def main():
     p.add_argument("--season", type=int)
     p.add_argument("--event")
     a = p.parse_args()
+    if a.offset is not None and (a.offset < 0 or a.simulate_live or a.start):
+        p.error("--offset requires real live capture and cannot be combined with --start")
     if a.auto_publish and (a.simulate_live or a.no_ocr or not a.season or not re.fullmatch(r"[A-Z0-9]+", a.event or "")):
         p.error("--auto-publish requires real live OCR, --season and --event")
     if a.auto_publish:
@@ -273,14 +276,21 @@ def main():
                     input_args = ["-re", "-ss", str(a.start), "-i", urls[0]]
                     print(f"Starting simulation at video second {a.start}", flush=True)
                 else:
-                    source = subprocess.Popen(base + ["--live-from-start"] +
-                        ["-o", "-", "--", a.url], stdout=subprocess.PIPE, stderr=dl)
+                    if a.offset is not None:
+                        origin_file = run / "offset_origin.json"
+                        print(f"Seeking directly to live fragment at {a.offset}s", flush=True)
+                        source = subprocess.Popen([sys.executable, str(Path(__file__).with_name("live_offset_probe.py")),
+                            a.url, "--offset", str(a.offset), "--continuous", "--output", "-",
+                            "--origin-file", str(origin_file)], stdout=subprocess.PIPE, stderr=dl)
+                    else:
+                        source = subprocess.Popen(base + ["--live-from-start"] +
+                            ["-o", "-", "--", a.url], stdout=subprocess.PIPE, stderr=dl)
                     input_args = ["-i", "pipe:0"]
                 decoder = subprocess.Popen(
                     ["ffmpeg", "-hide_banner", "-nostdin"] + input_args +
                     ["-vf", (f"select=gte(t\\,{a.start})," if a.start and not a.simulate_live else "") + f"fps=1/{a.interval},showinfo", "-q:v", "2"] +
                     (["-t", str(a.duration)] if a.duration else []) +
-                    ["-atomic_writing", "1", str(run / "frame_%08d.jpg")],
+                    ["-fps_mode", "passthrough", "-atomic_writing", "1", str(run / "frame_%08d.jpg")],
                     stdin=source.stdout if source else subprocess.DEVNULL,
                     stderr=subprocess.PIPE, text=True)
                 if source:
@@ -289,6 +299,8 @@ def main():
                     thread = threading.Thread(target=worker, daemon=True)
                     thread.start()
                 pending = []
+                origin = None
+                first_pts = None
 
                 def deliver(final=False):
                     while pending:
@@ -318,11 +330,15 @@ def main():
                     if m:
                         index = int(m.group(1))
                         pts = float(m.group(2))
+                        if a.offset is not None and origin is None:
+                            origin = json.loads(origin_file.read_text())["offset_seconds"]
+                            first_pts = pts
+                            print(f"Fragment origin: {origin}s; first decoder PTS: {pts}s", flush=True)
                         pending.append({"frame_index": index,
                             "frame_path": str(run / f"frame_{index+1:08d}.jpg"),
                             "decoder_pts_seconds": pts,
                             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
-                            "timestamp_seconds": (a.start if a.simulate_live else 0) + pts,
+                            "timestamp_seconds": (origin + pts - first_pts) if a.offset is not None else (a.start if a.simulate_live else 0) + pts,
                             "video_origin_verified": False})
                     deliver()
                 code = decoder.wait()
