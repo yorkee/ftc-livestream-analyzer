@@ -80,19 +80,19 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ftc-live-segment-") as temp:
         try:
             with (run / "yt-dlp.log").open("w") as dl, (run / "ffmpeg.log").open("w") as log, (run / "frames.jsonl").open("w") as manifest:
-                if a.simulate_live and (a.start or a.duration):
-                    end = str(a.start + a.duration) if a.duration else "inf"
-                    subprocess.run(base + ["--download-sections", f"*{a.start}-{end}",
-                        "--force-keyframes-at-cuts", "-o", str(Path(temp) / "segment.%(ext)s"),
-                        "--", a.url], stdout=dl, stderr=dl, check=True)
-                    files = list(Path(temp).glob("segment.*"))
-                    if len(files) != 1:
-                        raise RuntimeError("Expected one downloaded segment")
-                    input_args = ["-re", "-i", str(files[0])]
+                if a.simulate_live:
+                    resolved = subprocess.run(
+                        base + ["-g", "--", a.url],
+                        stdout=subprocess.PIPE, stderr=dl, text=True, check=True)
+                    urls = resolved.stdout.strip().splitlines()
+                    if len(urls) != 1 or not urls[0].startswith(("https://", "http://")):
+                        raise RuntimeError("Expected one direct video URL")
+                    input_args = ["-re", "-ss", str(a.start), "-i", urls[0]]
+                    print(f"Starting simulation at video second {a.start}", flush=True)
                 else:
-                    source = subprocess.Popen(base + ([] if a.simulate_live else ["--live-from-start"]) +
+                    source = subprocess.Popen(base + ["--live-from-start"] +
                         ["-o", "-", "--", a.url], stdout=subprocess.PIPE, stderr=dl)
-                    input_args = (["-re"] if a.simulate_live else []) + ["-i", "pipe:0"]
+                    input_args = ["-i", "pipe:0"]
                 decoder = subprocess.Popen(
                     ["ffmpeg", "-hide_banner", "-nostdin"] + input_args +
                     ["-vf", f"fps=1/{a.interval},showinfo", "-q:v", "2"] +
