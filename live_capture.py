@@ -234,14 +234,30 @@ def main():
                         total_time += elapsed
                         max_time = max(max_time, elapsed)
                         stats = {"processed": counts["processed"], "skipped": counts["skipped"],
-                            "scoreboard": counts["live"], "queue_depth": jobs.qsize(),
+                            "scoreboard": counts["live"], "ocr_timeouts": counts["ocr_timeouts"], "queue_depth": jobs.qsize(),
                             "detected_matches": len(emitted), "average_processing_seconds": total_time / counts["processed"],
                             "max_processing_seconds": max_time}
                         tmp = run / "stats.tmp"
                         tmp.write_text(json.dumps(stats, indent=2), encoding="utf-8")
                         tmp.replace(run / "stats.json")
                 except Exception as exc:
-                    errors.append(str(exc))
+                    if isinstance(exc, RuntimeError) and str(exc) == "Tesseract process timeout":
+                        counts["ocr_timeouts"] += 1
+                        with (run / "ocr_errors.jsonl").open("a", encoding="utf-8") as audit:
+                            audit.write(json.dumps({"frame_index": item["frame_index"],
+                                "timestamp_seconds": item["timestamp_seconds"],
+                                "error": str(exc)}) + "\n")
+                        print(f'OCR TIMEOUT {item["timestamp_seconds"]}: skipping frame', flush=True)
+                        if not a.keep_frames:
+                            Path(item["frame_path"]).unlink(missing_ok=True)
+                        stats_path = run / "stats.json"
+                        stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
+                        stats["ocr_timeouts"] = counts["ocr_timeouts"]
+                        tmp = run / "stats.tmp"
+                        tmp.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+                        tmp.replace(stats_path)
+                    else:
+                        errors.append(str(exc))
                 finally:
                     jobs.task_done()
 
