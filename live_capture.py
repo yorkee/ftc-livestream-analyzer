@@ -23,6 +23,7 @@ def main():
     p.add_argument("--interval", type=int, default=5)
     p.add_argument("--output", type=Path, default=Path("data/live_probe"))
     p.add_argument("--no-ocr", action="store_true")
+    p.add_argument("--keep-frames", action="store_true")
     a = p.parse_args()
     delay = a.delay if a.delay is not None else (0 if a.simulate_live else 300)
     if delay < 0 or a.interval <= 0 or a.start < 0 or (a.duration is not None and a.duration <= 0):
@@ -55,6 +56,7 @@ def main():
 
     def worker():
         recent = deque()
+        retained = deque()
         emitted = []
         counts = Counter()
         total_time = max_time = 0.0
@@ -120,6 +122,11 @@ def main():
                                 matches.flush()
                                 emitted.append(start)
                                 print(f'MATCH DETECTED {window["match_number"]} start={format_timestamp(start)} red={list(red)} blue={list(blue)} anchor={window["start_estimate_method"]}', flush=True)
+                        if not a.keep_frames:
+                            retained.append((row["timestamp_seconds"], Path(row["frame_path"])))
+                            while retained and row["timestamp_seconds"] - retained[0][0] > 60:
+                                _, expired = retained.popleft()
+                                expired.unlink(missing_ok=True)
                         elapsed = time.monotonic() - started
                         total_time += elapsed
                         max_time = max(max_time, elapsed)
