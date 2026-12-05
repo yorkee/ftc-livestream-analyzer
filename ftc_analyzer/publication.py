@@ -18,7 +18,9 @@ def prepare_report(report):
     if type(season) is not int or not isinstance(event, str) or not re.fullmatch(r"[A-Z0-9]+", event) or not isinstance(video, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
         raise ValueError("Invalid publication identity")
     for r in rows:
-        expected = "verified" if r.get("match_phase") == "qualification" else "ocr_validated" if r.get("match_phase") == "playoff" else None
+        expected = "ocr_validated" if r.get("detection_method") == "live" else "verified" if r.get("match_phase") == "qualification" else "ocr_validated" if r.get("match_phase") == "playoff" else None
+        if r.get("detection_method") == "live" and (r.get("processing_mode") != "live" or r.get("start_estimate_samples", 0) < 3 or r.get("publication_eligible") is not True):
+            raise ValueError("Ineligible live detection")
         if r["verification_status"] != expected or r.get("eligible_for_verification") is not True or r.get("window_classification") != "played" or r.get("needs_review") is not False or r.get("countdown_progression") is not True:
             raise ValueError("Inconsistent verification evidence")
     return {"p_season_year": season, "p_event_code": event, "p_youtube_video_id": video, "p_windows": rows}
