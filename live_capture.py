@@ -1,5 +1,6 @@
 """Live capture and archived simulation; raw OCR only, no publication."""
 import argparse
+from collections import Counter, deque
 import json
 import queue
 import re
@@ -33,7 +34,7 @@ def main():
             p.error(f"{tool} not found on PATH")
     if not a.no_ocr:
         import cv2
-        from ftc_analyzer.video_ocr import run_ocr, format_timestamp
+        from ftc_analyzer.video_ocr import run_ocr, format_timestamp, build_observed_match_windows
     a.output.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="capture-", dir=a.output))
     print(f"Output: {run}", flush=True)
@@ -53,7 +54,11 @@ def main():
     sentinel = object()
 
     def worker():
-        with (run / "ocr.jsonl").open("w", encoding="utf-8") as out:
+        recent = deque()
+        emitted = []
+        counts = Counter()
+        total_time = max_time = 0.0
+        with (run / "ocr.jsonl").open("w", encoding="utf-8") as out, (run / "detected_matches.jsonl").open("w", encoding="utf-8") as matches:
             while True:
                 item = jobs.get()
                 try:
@@ -61,6 +66,7 @@ def main():
                         return
                     if errors:
                         continue
+                    started = time.monotonic()
                     image = cv2.imread(item["frame_path"])
                     if image is None:
                         raise RuntimeError("Unreadable completed JPEG")
@@ -71,6 +77,59 @@ def main():
                         out.write(json.dumps(row) + "\n")
                         out.flush()
                         print(f'OCR {row["timestamp"]}: {row.get("scoreboard_format")} match={row.get("match_number_candidate")} red={row.get("red_team_numbers")} blue={row.get("blue_team_numbers")}', flush=True)
+                        counts["processed"] += 1
+                        counts[row.get("scoreboard_format", "unknown")] += 1
+                        recent.append(row)
+                        # Retain match evidence beyond the 60-second recent-frame horizon.
+                        while recent and row["timestamp_seconds"] - recent[0]["timestamp_seconds"] > 300:
+                            recent.popleft()
+                        if row.get("scoreboard_format") == "live":
+                            for window in build_observed_match_windows(list(recent), a.interval):
+                                start = window.get("estimated_start_seconds")
+                                if (start is None or window.get("needs_review")
+                                        or window.get("start_estimate_samples", 0) < 2
+                                        or not window.get("countdown_progression")):
+                                    continue
+                                if any(abs(start - old) <= 30 for old in emitted):
+                                    continue
+                                consensus = set(window.get("team_numbers_seen", []))
+                                votes = Counter()
+                                for evidence in recent:
+                                    if not window["first_seen_seconds"] <= evidence["timestamp_seconds"] <= window["last_seen_seconds"]:
+                                        continue
+                                    if evidence.get("match_number_candidate") != window["match_number"]:
+                                        continue
+                                    red = tuple(sorted(evidence.get("red_team_numbers") or []))
+                                    blue = tuple(sorted(evidence.get("blue_team_numbers") or []))
+                                    if len(red) == len(blue) == 2 and len(set(red + blue)) == 4 and set(red + blue) == consensus:
+                                        votes[(red, blue)] += 1
+                                if not votes:
+                                    continue
+                                (red, blue), support = votes.most_common(1)[0]
+                                if support < 2 or support * 2 <= sum(votes.values()):
+                                    continue
+                                record = {**window, "red_team_numbers": list(red),
+                                    "blue_team_numbers": list(blue), "alliance_support": support,
+                                    "source_url": a.url, "detection_method": "live",
+                                    "processing_mode": "simulation" if a.simulate_live else "live",
+                                    "ocr_version": row.get("ocr_version"),
+                                    "batch_validated": False, "overridable": True,
+                                    "video_origin_verified": False, "publication_eligible": False,
+                                    "detected_at_video_seconds": row["timestamp_seconds"]}
+                                matches.write(json.dumps(record) + "\n")
+                                matches.flush()
+                                emitted.append(start)
+                                print(f'MATCH DETECTED {window["match_number"]} start={format_timestamp(start)} red={list(red)} blue={list(blue)} anchor={window["start_estimate_method"]}', flush=True)
+                        elapsed = time.monotonic() - started
+                        total_time += elapsed
+                        max_time = max(max_time, elapsed)
+                        stats = {"processed": counts["processed"], "skipped": counts["skipped"],
+                            "scoreboard": counts["live"], "queue_depth": jobs.qsize(),
+                            "detected_matches": len(emitted), "average_processing_seconds": total_time / counts["processed"],
+                            "max_processing_seconds": max_time}
+                        tmp = run / "stats.tmp"
+                        tmp.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+                        tmp.replace(run / "stats.json")
                 except Exception as exc:
                     errors.append(str(exc))
                 finally:
