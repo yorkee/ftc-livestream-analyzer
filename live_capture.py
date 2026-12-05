@@ -56,7 +56,17 @@ def main():
     p.add_argument("--output", type=Path, default=Path("data/live_probe"))
     p.add_argument("--no-ocr", action="store_true")
     p.add_argument("--keep-frames", action="store_true")
+    p.add_argument("--auto-publish", action="store_true")
+    p.add_argument("--season", type=int)
+    p.add_argument("--event")
     a = p.parse_args()
+    if a.auto_publish and (a.simulate_live or a.no_ocr or not a.season or not re.fullmatch(r"[A-Z0-9]+", a.event or "")):
+        p.error("--auto-publish requires real live OCR, --season and --event")
+    if a.auto_publish:
+        from dotenv import load_dotenv
+        from ftc_analyzer.publication import Publisher
+        load_dotenv()
+        publisher = Publisher()
     parsed = urlparse(a.url)
     video_id = parsed.path.strip("/") if parsed.hostname == "youtu.be" else parse_qs(parsed.query).get("v", [""])[0]
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
@@ -89,6 +99,34 @@ def main():
     jobs = queue.Queue(maxsize=120)
     errors = []
     sentinel = object()
+
+    publish_jobs = queue.Queue()
+    def publish_worker():
+        with (run / "publication.jsonl").open("a", encoding="utf-8") as audit:
+            while True:
+                record = publish_jobs.get()
+                if record is sentinel:
+                    return
+                for attempt in range(3):
+                    try:
+                        preview = publisher.publish([record], dry_run=True)
+                        if preview.get("review_count"):
+                            result = {"status": "review", "preview": preview}
+                        else:
+                            result = {"status": "published", "result": publisher.publish([record], dry_run=False)}
+                        break
+                    except Exception as exc:
+                        result = {"status": "failed", "error": str(exc)}
+                        if attempt < 2:
+                            time.sleep(5 * (attempt + 1))
+                audit.write(json.dumps({"record": record, **result}) + "\n")
+                audit.flush()
+                print("PUBLICATION", result["status"], record["match_number"], flush=True)
+
+    publication_thread = None
+    if a.auto_publish:
+        publication_thread = threading.Thread(target=publish_worker, daemon=True)
+        publication_thread.start()
 
     def worker():
         recent = deque()
@@ -177,8 +215,14 @@ def main():
                                     "detected_at_utc": datetime.now(timezone.utc).isoformat(),
                                     "frame_url": f"https://www.youtube.com/watch?v={video_id}&t={max(0, int(row['timestamp_seconds']))}s",
                                 }
+                                if a.auto_publish:
+                                    record.update(season_year=a.season, event_code=a.event, youtube_video_id=video_id,
+                                                  verification_status="ocr_validated", eligible_for_verification=True,
+                                                  window_classification="played", publication_eligible=True)
                                 matches.write(json.dumps(record) + "\n")
                                 matches.flush()
+                                if a.auto_publish:
+                                    publish_jobs.put(record.copy())
                                 emitted.append(start)
                                 print(f'MATCH DETECTED {window["match_number"]} start={format_timestamp(start)} red={list(red)} blue={list(blue)} anchor={window["start_estimate_method"]}', flush=True)
                         if not a.keep_frames:
@@ -290,6 +334,9 @@ def main():
                     except queue.Full:
                         pass
                 thread.join()
+    if publication_thread:
+        publish_jobs.put(sentinel)
+        publication_thread.join()
     if errors:
         raise RuntimeError(f"OCR failed: {errors}")
     print(f"Capture ended: {run}. Verify timestamp origin before using links.")
