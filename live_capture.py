@@ -1,5 +1,36 @@
 """Live capture and archived simulation; raw OCR only, no publication."""
 import argparse
+from urllib.parse import urlparse, parse_qs
+
+
+def parse_label(text):
+    qual = re.search(r'\bQualification\s+(\d{1,3})(?:\s+of\s+(\d{1,3}))?\b', text, re.I)
+    playoff = re.search(r'\bPlayoff\s+Match\s+(\d{1,3})\b', text, re.I)
+    if bool(qual) == bool(playoff):
+        return None
+    if qual:
+        number = int(qual[1])
+        total = int(qual[2]) if qual[2] else None
+        return ('qualification', number, total) if number > 0 and (total is None or number <= total) else None
+    return ('playoff', int(playoff[1]), None) if int(playoff[1]) > 0 else None
+
+
+def read_label(image):
+    import cv2
+    import pytesseract
+    h, w = image.shape[:2]
+    labels = []
+    for top in (0, h - round(h * 170 / 720)):
+        crop = image[top:top + round(h * 50 / 720), round(w * 720 / 1280):round(w * 1055 / 1280)]
+        if crop.size:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            text = pytesseract.image_to_string(gray, config='--psm 7', timeout=5).strip()
+            label = parse_label(text)
+            if label:
+                labels.append((label, text))
+    return labels[0] if len(labels) == 1 else (None, '')
+
 from collections import Counter, deque
 import json
 import queue
@@ -25,6 +56,10 @@ def main():
     p.add_argument("--no-ocr", action="store_true")
     p.add_argument("--keep-frames", action="store_true")
     a = p.parse_args()
+    parsed = urlparse(a.url)
+    video_id = parsed.path.strip("/") if parsed.hostname == "youtu.be" else parse_qs(parsed.query).get("v", [""])[0]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        p.error("Use a YouTube watch or youtu.be URL")
     delay = a.delay if a.delay is not None else (0 if a.simulate_live else 300)
     if delay < 0 or a.interval <= 0 or a.start < 0 or (a.duration is not None and a.duration <= 0):
         p.error("Invalid timing parameters")
@@ -76,6 +111,13 @@ def main():
                     item["timestamp"] = format_timestamp(item["timestamp_seconds"])
                     rows = run_ocr([item], enable_voting=False, enable_schedule=False)
                     for row in rows:
+                        if row.get("scoreboard_format") == "live":
+                            label, raw = read_label(image)
+                            row["match_label_raw"] = raw
+                            row["match_phase"] = label[0] if label else None
+                            row["qualification_total"] = label[2] if label else None
+                            row["match_number_candidate"] = label[1] if label else None
+                            row["ocr_text"] = raw
                         out.write(json.dumps(row) + "\n")
                         out.flush()
                         print(f'OCR {row["timestamp"]}: {row.get("scoreboard_format")} match={row.get("match_number_candidate")} red={row.get("red_team_numbers")} blue={row.get("blue_team_numbers")}', flush=True)
@@ -89,7 +131,8 @@ def main():
                             for window in build_observed_match_windows(list(recent), a.interval):
                                 start = window.get("estimated_start_seconds")
                                 if (start is None or window.get("needs_review")
-                                        or window.get("start_estimate_samples", 0) < 2
+                                        or window.get("start_estimate_samples", 0) < 3
+                                        or window.get("match_phase") not in ("qualification", "playoff")
                                         or not window.get("countdown_progression")):
                                     continue
                                 if any(abs(start - old) <= 30 for old in emitted):
@@ -99,7 +142,8 @@ def main():
                                 for evidence in recent:
                                     if not window["first_seen_seconds"] <= evidence["timestamp_seconds"] <= window["last_seen_seconds"]:
                                         continue
-                                    if evidence.get("match_number_candidate") != window["match_number"]:
+                                    if (evidence.get("match_number_candidate") != window["match_number"]
+                                            or evidence.get("match_phase") != window["match_phase"]):
                                         continue
                                     red = tuple(sorted(evidence.get("red_team_numbers") or []))
                                     blue = tuple(sorted(evidence.get("blue_team_numbers") or []))
@@ -108,9 +152,10 @@ def main():
                                 if not votes:
                                     continue
                                 (red, blue), support = votes.most_common(1)[0]
-                                if support < 2 or support * 2 <= sum(votes.values()):
+                                if support < 3 or support * 2 <= sum(votes.values()):
                                     continue
-                                record = {**window, "red_team_numbers": list(red),
+                                record = {**window, "video_id": video_id,
+                                    "youtube_url": f"https://www.youtube.com/watch?v={video_id}&t={max(0, int(start))}s", "red_team_numbers": list(red),
                                     "blue_team_numbers": list(blue), "alliance_support": support,
                                     "source_url": a.url, "detection_method": "live",
                                     "processing_mode": "simulation" if a.simulate_live else "live",
