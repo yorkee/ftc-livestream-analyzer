@@ -1,5 +1,6 @@
 """Live capture and archived simulation; raw OCR only, no publication."""
 import argparse
+from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
 
@@ -163,6 +164,19 @@ def main():
                                     "batch_validated": False, "overridable": True,
                                     "video_origin_verified": False, "publication_eligible": False,
                                     "detected_at_video_seconds": row["timestamp_seconds"]}
+                                evidence_dir = run / "timestamp_evidence"
+                                evidence_dir.mkdir(exist_ok=True)
+                                evidence_path = evidence_dir / f"{row['frame_index']:08d}_{window['match_phase']}_{window['match_number']}.jpg"
+                                shutil.copy2(row["frame_path"], evidence_path)
+                                record["timestamp_evidence"] = {
+                                    "frame_path": str(evidence_path),
+                                    "video_seconds": row["timestamp_seconds"],
+                                    "decoder_pts_seconds": row["decoder_pts_seconds"],
+                                    "observed_clock": row.get("match_clock"),
+                                    "captured_at_utc": row.get("captured_at_utc"),
+                                    "detected_at_utc": datetime.now(timezone.utc).isoformat(),
+                                    "frame_url": f"https://www.youtube.com/watch?v={video_id}&t={max(0, int(row['timestamp_seconds']))}s",
+                                }
                                 matches.write(json.dumps(record) + "\n")
                                 matches.flush()
                                 emitted.append(start)
@@ -249,6 +263,7 @@ def main():
                         pending.append({"frame_index": index,
                             "frame_path": str(run / f"frame_{index+1:08d}.jpg"),
                             "decoder_pts_seconds": pts,
+                            "captured_at_utc": datetime.now(timezone.utc).isoformat(),
                             "timestamp_seconds": a.start + pts,
                             "video_origin_verified": False})
                     deliver()
