@@ -7,6 +7,8 @@ import argparse
 import inspect
 import math
 import sys
+import json
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from yt_dlp import YoutubeDL
@@ -18,6 +20,8 @@ def main():
     p.add_argument("url")
     p.add_argument("--offset", required=True, type=float)
     p.add_argument("--output", default="offset-probe.mp4")
+    p.add_argument("--continuous", action="store_true")
+    p.add_argument("--origin-file", type=Path)
     a = p.parse_args()
     if not math.isfinite(a.offset) or a.offset < 0:
         p.error("offset must be finite and nonnegative")
@@ -41,12 +45,18 @@ def main():
             number = int(seq[0])
             if number < target:
                 continue
-            if number != target:
+            if not state["selected"] and number != target:
                 raise RuntimeError(f"Requested fragment {target} unavailable; got {number}")
-            print(f"Downloading candidate fragment {number}; nominal timestamp={number * duration}s (not verified)", file=sys.stderr, flush=True)
+            if not state["selected"]:
+                if a.origin_file:
+                    tmp = a.origin_file.with_suffix(".tmp")
+                    tmp.write_text(json.dumps({"offset_seconds": number * duration, "fragment": number, "target_duration": duration}))
+                    tmp.replace(a.origin_file)
+                print(f"Downloading candidate fragment {number}; nominal timestamp={number * duration}s (not verified)", file=sys.stderr, flush=True)
             state["selected"] = True
             yield fragment
-            return
+            if not a.continuous:
+                return
 
     YoutubeIE._live_adaptive_fragments = seek
     try:
