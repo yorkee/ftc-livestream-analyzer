@@ -58,11 +58,19 @@ def main():
             if not a.continuous:
                 return
 
+    class StderrLogger:
+        def debug(self, message):
+            print(message, file=sys.stderr, flush=True)
+        info = debug
+        warning = debug
+        error = debug
+
     YoutubeIE._live_adaptive_fragments = seek
     try:
         with YoutubeDL({"format": "bv[height<=720][protocol=http_dash_segments_generator]",
                         "live_from_start": True, "noplaylist": True,
                         "outtmpl": a.output, "skip_unavailable_fragments": False,
+                        "logger": StderrLogger(), "quiet": True, "noprogress": True,
                         "overwrites": False}) as ydl:
             result = ydl.download([a.url])
         if result or not state["selected"]:
