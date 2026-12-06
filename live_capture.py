@@ -63,6 +63,8 @@ def capture():
     p.add_argument("--event")
     p.add_argument("--no-recovery", action="store_true")
     a = p.parse_args()
+    if a.offset == 0:
+        a.offset = None
     if a.offset is not None and (a.offset < 0 or a.simulate_live or a.start):
         p.error("--offset requires real live capture and cannot be combined with --start")
     if a.auto_publish and (a.simulate_live or a.no_ocr or not a.season or not re.fullmatch(r"[A-Z0-9]+", a.event or "")):
@@ -93,10 +95,13 @@ def capture():
     base = ["yt-dlp", "--no-playlist", "-f", "bv[height<=720]"]
     if not a.simulate_live:
         print("Waiting for broadcast...", flush=True)
-        status = subprocess.run(
+        try:
+            status = subprocess.run(
             ["yt-dlp", "--wait-for-video", "30", "--skip-download",
              "--print", "%(live_status)s", "--", a.url],
-            capture_output=False, stdout=subprocess.PIPE, text=True, check=True)
+                capture_output=False, stdout=subprocess.PIPE, text=True, check=True, timeout=90)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            raise CaptureInterrupted(f"Broadcast probe failed: {exc}") from exc
         if status.stdout.strip() != "is_live":
             raise SystemExit(f"Expected active livestream, got {status.stdout!r}")
     print(f"Waiting {delay} seconds", flush=True)
@@ -328,11 +333,34 @@ def capture():
                                 except queue.Full:
                                     pass
 
-                for line in decoder.stderr:
+                # Drain stderr independently so a blocked network read cannot block the watchdog.
+                lines = queue.Queue()
+                def read_decoder():
+                    try:
+                        for entry in decoder.stderr:
+                            lines.put(entry)
+                    finally:
+                        lines.put(None)
+                threading.Thread(target=read_decoder, daemon=True).start()
+                last_frame = time.monotonic()
+                seen_frame = False
+                while True:
+                    try:
+                        line = lines.get(timeout=1)
+                    except queue.Empty:
+                        line = ""
+                    if line is None:
+                        break
+                    if not a.simulate_live and time.monotonic() - last_frame > (60 if seen_frame else 90):
+                        raise CaptureInterrupted(f"STREAM_STALLED: no new decoder frames; inspect {run}")
+                    if not line:
+                        continue
                     log.write(line)
                     log.flush()
                     m = re.search(r"\bn:\s*(\d+).*?\bpts_time:\s*([-+\d.eE]+)", line)
                     if m:
+                        last_frame = time.monotonic()
+                        seen_frame = True
                         index = int(m.group(1))
                         pts = float(m.group(2))
                         if a.offset is not None and origin is None:
@@ -346,12 +374,17 @@ def capture():
                             "timestamp_seconds": (origin + pts - first_pts) if a.offset is not None else (a.start if a.simulate_live else 0) + pts,
                             "video_origin_verified": False})
                     deliver()
+                    # OCR backpressure is not a network stall.
+                    if m:
+                        last_frame = time.monotonic()
                 code = decoder.wait()
                 deliver(final=True)
                 if code:
                     raise CaptureInterrupted(f"FFmpeg exited {code}; inspect {run}")
-                if source and not a.duration and source.wait() != 0:
+                if source and not a.duration and source.wait(timeout=15) != 0:
                     raise CaptureInterrupted(f"yt-dlp failed; inspect {run}")
+        except subprocess.TimeoutExpired as exc:
+            raise CaptureInterrupted(f"Source did not exit; inspect {run}") from exc
         finally:
             for proc in (decoder, source):
                 if proc is not None and proc.poll() is None:
@@ -382,6 +415,7 @@ class CaptureInterrupted(RuntimeError):
 
 
 def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(value, indent=2), encoding="utf-8")
     tmp.replace(path)
