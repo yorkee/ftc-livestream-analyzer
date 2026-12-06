@@ -34,6 +34,7 @@ def read_label(image):
 
 from collections import Counter, deque
 import json
+import os
 import queue
 import re
 import shutil
@@ -45,7 +46,7 @@ import time
 from pathlib import Path
 
 
-def main():
+def capture():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("url")
     p.add_argument("--simulate-live", action="store_true")
@@ -60,6 +61,7 @@ def main():
     p.add_argument("--auto-publish", action="store_true")
     p.add_argument("--season", type=int)
     p.add_argument("--event")
+    p.add_argument("--no-recovery", action="store_true")
     a = p.parse_args()
     if a.offset is not None and (a.offset < 0 or a.simulate_live or a.start):
         p.error("--offset requires real live capture and cannot be combined with --start")
@@ -86,6 +88,8 @@ def main():
     a.output.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="capture-", dir=a.output))
     print(f"Output: {run}", flush=True)
+    if os.environ.get("FTC_LIVE_SESSION"):
+        atomic_json(Path(os.environ["FTC_LIVE_SESSION"]) / "active.json", {"run": str(run.resolve())})
     base = ["yt-dlp", "--no-playlist", "-f", "bv[height<=720]"]
     if not a.simulate_live:
         print("Waiting for broadcast...", flush=True)
@@ -241,6 +245,7 @@ def main():
                         tmp = run / "stats.tmp"
                         tmp.write_text(json.dumps(stats, indent=2), encoding="utf-8")
                         tmp.replace(run / "stats.json")
+                        atomic_json(run / "checkpoint.json", {"timestamp_seconds": row["timestamp_seconds"], "video_id": video_id, "season": a.season, "event": a.event})
                 except Exception as exc:
                     if isinstance(exc, RuntimeError) and str(exc) == "Tesseract process timeout":
                         counts["ocr_timeouts"] += 1
@@ -344,9 +349,9 @@ def main():
                 code = decoder.wait()
                 deliver(final=True)
                 if code:
-                    raise RuntimeError(f"FFmpeg exited {code}; inspect {run}")
+                    raise CaptureInterrupted(f"FFmpeg exited {code}; inspect {run}")
                 if source and not a.duration and source.wait() != 0:
-                    raise RuntimeError(f"yt-dlp failed; inspect {run}")
+                    raise CaptureInterrupted(f"yt-dlp failed; inspect {run}")
         finally:
             for proc in (decoder, source):
                 if proc is not None and proc.poll() is None:
@@ -364,16 +369,38 @@ def main():
                     except queue.Full:
                         pass
                 thread.join()
-    if publication_thread:
-        publish_jobs.put(sentinel)
-        publication_thread.join()
+            if publication_thread:
+                publish_jobs.put(sentinel)
+                publication_thread.join()
     if errors:
         raise RuntimeError(f"OCR failed: {errors}")
     print(f"Capture ended: {run}. Verify timestamp origin before using links.")
 
 
+class CaptureInterrupted(RuntimeError):
+    pass
+
+
+def atomic_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def main():
+    # Simulation and explicitly bounded captures retain their original behavior.
+    if any(arg.split("=")[0] in ("--simulate-live", "--duration", "--no-ocr", "--no-recovery") for arg in sys.argv[1:]):
+        capture()
+        return
+    from live_recovery import supervise
+    supervise()
+
+
 if __name__ == "__main__":
     try:
         main()
+    except CaptureInterrupted as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        sys.exit(75)
     except KeyboardInterrupt:
         sys.exit(130)
