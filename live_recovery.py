@@ -1,5 +1,6 @@
 """Restart interrupted live captures without losing their publication audit."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,34 @@ def supervise():
     offset = args.offset if args.offset is not None else args.start
     attempts = []
     failures = 0
+    high_water = None
+    # Persist progress separately from individual attempt directories.
+    identity = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()[:20]
+    persistent = args.output / f"resume-{identity}.json"
+    if persistent.exists():
+        saved = json.loads(persistent.read_text())
+        high_water = saved.get("high_water")
+        attempts = saved.get("attempts", [])
+        if high_water is not None:
+            offset = max(offset, int(high_water) - 120)
+    def retry_command():
+        result = []
+        skip = False
+        for token in original:
+            if skip:
+                skip = False
+                continue
+            if token in ("--offset", "--start", "--delay"):
+                skip = True
+                continue
+            if token.split("=")[0] in ("--offset", "--start", "--delay"):
+                continue
+            result.append(token)
+        if offset > 0:
+            result.extend(["--offset", str(offset)])
+        return result + ["--delay", "0"]
+    if high_water is not None:
+        command = retry_command()
     print("Recovery session:", session, flush=True)
     while True:
         active = session / "active.json"
@@ -81,9 +110,11 @@ def supervise():
                         print("Publication recovery deferred:", exc, flush=True)
         if checkpoint:
             position = checkpoint["timestamp_seconds"]
-            if position > offset + 120:
+            if high_water is None or position > high_water:
+                high_water = position
                 failures = 0
-            offset = max(0, int(position) - 120)
+            offset = max(0, int(high_water) - 120)
+        atomic_json(persistent, {"high_water": high_water, "attempts": attempts})
         atomic_json(session / "checkpoint.json", {"resume_offset": offset, "last_checkpoint": checkpoint,
                     "attempts": attempts, "exit_code": code})
         if code not in (0, 75):
@@ -102,19 +133,9 @@ def supervise():
             print("Capture ended; broadcast status uncertain. Retained checkpoint.", flush=True)
             return
         delay = (10, 30, 60, 120)[min(failures, 3)]
+        if failures >= 2:
+            print("STREAM_STALLED: repeated interruption without sustained progress; waiting before retry", flush=True)
         failures += 1
         print(f"Capture interrupted; retry in {delay}s from {offset}s (status={state})", flush=True)
         time.sleep(delay)
-        command = []
-        skip = False
-        for token in original:
-            if skip:
-                skip = False
-                continue
-            if token in ("--offset", "--start", "--delay"):
-                skip = True
-                continue
-            if token.split("=")[0] in ("--offset", "--start", "--delay"):
-                continue
-            command.append(token)
-        command.extend(["--offset", str(offset), "--delay", "0"])
+        command = retry_command()
