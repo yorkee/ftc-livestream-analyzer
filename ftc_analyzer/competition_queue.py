@@ -167,14 +167,13 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         def report(p, message):
             queue.progress(job, p)
             notify(p, message)
-        report(5, "Downloading or reusing recording")
-        # Existing downloader validates the expected filename and reuses completed files.
-        path = download_video("https://www.youtube.com/watch?v=" + video_id, video_id,
-                              cache / "videos", max_height, 0, None)
-        report(25, "Capturing or reusing frames")
+        report(5, "Checking cached frames")
         manifest = cache / "frames.json"
         frames = json.loads(manifest.read_text()) if manifest.exists() else []
         if not frames or not all(Path(f["frame_path"]).is_file() for f in frames):
+            path = download_video("https://www.youtube.com/watch?v=" + video_id, video_id,
+                                  cache / "videos", max_height, 0, None)
+            report(25, "Capturing frames")
             checkpoint = cache / f"checkpoint_ocr_v{OCR_VERSION}.json"
             checkpoint.unlink(missing_ok=True)
             frames = extract_frames(path, cache / "frames", interval, start_offset_seconds=0,
@@ -252,6 +251,8 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         return summary
     except Exception as exc:
         traceback.print_exc()
+        if summary and summary.get("publication_status") == "pending":
+            summary["publication_status"] = "failed_or_uncertain"
         try:
             queue.finish(job, summary=summary, error=f"{type(exc).__name__}: {exc}")
         except Exception:
