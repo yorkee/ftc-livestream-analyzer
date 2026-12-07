@@ -178,7 +178,18 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
             checkpoint.unlink(missing_ok=True)
             frames = extract_frames(path, cache / "frames", interval, start_offset_seconds=0,
                                     duration_seconds=None)
+            captured = sorted((cache / "frames").glob("frame_*.jpg"))
+            if not frames or len(captured) != len(frames) or not all(Path(f["frame_path"]).is_file() and Path(f["frame_path"]).stat().st_size > 0 for f in frames):
+                raise RuntimeError("Incomplete frame extraction; downloaded video retained")
             atomic(manifest, frames)
+            # Only remove the exact queue-owned download after the manifest is saved.
+            try:
+                if path.parent.resolve() == (cache / "videos").resolve() and not path.is_symlink():
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                import logging
+                logging.getLogger(__name__).warning("Queue job %s video cleanup failed: %s", job["id"], exc)
+                notify(25, "Frames saved; video cleanup failed (see log)")
         checkpoint = cache / f"checkpoint_ocr_v{OCR_VERSION}.json"
         rows = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
         if len(rows) > len(frames) or any(r["frame_index"] != f["frame_index"]
