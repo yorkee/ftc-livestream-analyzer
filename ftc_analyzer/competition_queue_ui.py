@@ -7,7 +7,8 @@ from .competition_queue import CompetitionQueue, process_job, process_batch
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
-    st.caption("Verified recordings queued by the directory. Processing, validation and publication are manual. Published means at least one recording exists in Supabase.")
+    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published means at least one recording exists in Supabase.")
+    auto_publication = st.checkbox("Automatically validate and publish queue jobs", value=True)
     status = st.selectbox("Job status", ["All", "pending", "completed", "published", "processing", "failed"])
     page = st.number_input("Queue page", min_value=1, value=1, step=1)
     st.button("Refresh queue")
@@ -18,8 +19,10 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         st.warning(str(exc))
         return
     if "queue_batch_outcomes" in st.session_state:
-        st.subheader("Last batch outcomes")
-        st.dataframe(st.session_state["queue_batch_outcomes"], use_container_width=True)
+        issues = [r for r in st.session_state["queue_batch_outcomes"] if r.get("error")]
+        if issues:
+            st.subheader("Batch issues")
+            st.dataframe(issues, use_container_width=True)
     confirmed = st.checkbox("Confirm sequential processing of all pending recordings")
     if st.button("Process all pending jobs", disabled=not confirmed):
         try:
@@ -34,7 +37,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
             bar = st.progress(0, text="Starting batch")
             def batch_progress(job, percent, message):
                 bar.progress(percent, text=f"#{job['id']} {job['event_code']}: {message}")
-            st.session_state["queue_batch_outcomes"] = process_batch(queue, pending, data_dir, int(interval), int(max_height), batch_progress)
+            st.session_state["queue_batch_outcomes"] = process_batch(queue, pending, data_dir, int(interval), int(max_height), batch_progress, auto_publication=auto_publication, username=username, token=token)
             st.rerun()
         except Exception as exc:
             st.error(f"Batch setup failed: {exc}")
@@ -61,7 +64,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
             bar = st.progress(0, text="Starting selected batch")
             def selected_progress(job, percent, message):
                 bar.progress(percent, text=f"#{job['id']} {job['event_code']}: {message}")
-            st.session_state["queue_batch_outcomes"] = process_batch(queue, selected_rows, data_dir, int(interval), int(max_height), selected_progress)
+            st.session_state["queue_batch_outcomes"] = process_batch(queue, selected_rows, data_dir, int(interval), int(max_height), selected_progress, auto_publication=auto_publication, username=username, token=token)
             st.rerun()
         st.info("Select exactly one recording to inspect saved results or retry it manually.")
         return
@@ -69,7 +72,9 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     selected = job["id"]
     st.write(f"Selected: #{selected} · {job['event_name']}")
     st.caption(f"Status: {job['display_status']} · {job['published_recordings']} published recordings")
-    if job.get("result_summary"):
+    if job.get("last_error"):
+        st.error(job["last_error"])
+    if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published")):
         st.json(job["result_summary"])
     def show_results():
         folder = Path(data_dir) / "competition_queue" / str(selected) / str(job["attempts"]) / "ocr"
@@ -91,7 +96,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
             st.download_button("Download saved windows", path.read_bytes(), file_name="windows.json", mime="application/json", key=f"windows_{selected}")
             if job["status"] in ("completed", "failed"):
                 st.subheader("Verify match windows")
-                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"]}, key=f"queue_verify_{selected}_{folder.parent.name}")
+                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"], "job_id": selected}, key=f"queue_verify_{selected}_{folder.parent.name}")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             st.warning(f"Could not read candidate match windows: {type(exc).__name__}")
     if job["status"] in ("completed", "failed"):
@@ -113,7 +118,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
                 column_config={"youtube_link": st.column_config.LinkColumn("YouTube link")})
         try:
             process_job(queue, job, data_dir, int(interval), int(max_height),
-                        lambda p, message: bar.progress(p, text=message), preview)
+                        lambda p, message: bar.progress(p, text=message), preview, auto_publication=auto_publication, username=username, token=token)
             st.rerun()
         except Exception as exc:
             st.error(f"Processing stopped: {type(exc).__name__}: {exc}")
