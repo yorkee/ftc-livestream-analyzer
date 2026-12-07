@@ -140,7 +140,8 @@ class CompetitionQueue:
 
 
 def process_job(queue, selected, data_dir, interval=10, max_height=720,
-                notify=lambda p, s: None, preview=lambda rows, windows, stats: None):
+                notify=lambda p, s: None, preview=lambda rows, windows, stats: None,
+                *, auto_publication=True, username="", token=""):
     """Checkpoint raw OCR locally; never publish unverified matches."""
     import json
     import re
@@ -150,6 +151,7 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
     from .video_ocr import download_video, extract_frames, run_ocr, build_observed_match_windows, save_ocr_results, OCR_VERSION
     video_id = selected.get("youtube_video_id") or ""
     job = queue.claim(selected)
+    summary = None
     try:
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             raise ValueError("Job needs a valid normalized YouTube ID.")
@@ -240,20 +242,26 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         summary = {"frames": len(frames), "ocr_rows": len(rows), "candidate_windows": len(windows),
                    "failed_frames": stats["failed"], "frames_with_ocr_errors": stats["frames_with_ocr_errors"], "ocr_version": OCR_VERSION, "artifact_dir": str(root / "ocr"),
                    "published": False, "interval_seconds": interval, "max_height": max_height}
+        if auto_publication:
+            from .queue_publication import auto_publish
+            summary["publication_status"] = "pending"
+            summary.update(auto_publish(job, windows, root / "ocr", report, username, token))
+            summary["publication_status"] = "published"
         queue.finish(job, summary=summary)
-        notify(100, "Completed; results saved locally")
+        notify(100, "Completed")
         return summary
     except Exception as exc:
         traceback.print_exc()
         try:
-            queue.finish(job, error=f"{type(exc).__name__}: {exc}")
+            queue.finish(job, summary=summary, error=f"{type(exc).__name__}: {exc}")
         except Exception:
             traceback.print_exc()
         raise
 
 
 def process_batch(queue, jobs, data_dir, interval=10, max_height=720,
-                  notify=lambda job, p, message: None, processor=process_job):
+                  notify=lambda job, p, message: None, processor=process_job, *,
+                  auto_publication=True, username="", token=""):
     """Process a fixed snapshot once; isolate failures and retain local artifacts."""
     outcomes = []
     seen = set()
@@ -266,8 +274,9 @@ def process_batch(queue, jobs, data_dir, interval=10, max_height=720,
             outcomes.append({**outcome, "status": "skipped"})
             continue
         try:
+            options = dict(auto_publication=auto_publication, username=username, token=token) if processor is process_job else {}
             summary = processor(queue, job, data_dir, interval, max_height,
-                                lambda p, message: notify(job, p, message))
+                                lambda p, message: notify(job, p, message), **options)
             outcomes.append({**outcome, "status": "completed", "summary": summary})
         except QueueConflict as exc:
             outcomes.append({**outcome, "status": "skipped", "error": str(exc)})
