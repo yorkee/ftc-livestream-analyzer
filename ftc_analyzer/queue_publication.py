@@ -23,8 +23,10 @@ def auto_publish(job, windows, folder, notify, username="", token="", publisher=
     report = verify_windows(windows, official, season, event, job["youtube_video_id"])
     save("verification_report.json", report)
     counts = Counter(r["verification_status"] for r in report)
-    if counts["review"] or any(r.get("needs_review") or r.get("window_classification") == "needs_review" for r in report):
-        raise ValueError("Verification requires review; see verification_report.json")
+    # Match the manual publication workflow: only validated rows reach the RPC.
+    # Excluded, duplicate and unresolved rows remain in the saved report.
+    if counts["review"]:
+        raise ValueError(f"{counts['review']} eligible windows require verification review; see verification_report.json")
     eligible = [r for r in report if r["verification_status"] in ACCEPTED]
     if not eligible:
         raise ValueError("No eligible verified match windows")
