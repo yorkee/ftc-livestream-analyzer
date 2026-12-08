@@ -70,26 +70,49 @@ class CompetitionQueue:
         return rows
 
     def _publication_counts(self, rows):
+        import json
+        from collections import Counter
+
+        groups = {}
         for row in rows:
             row["published_recordings"] = 0
             row["display_status"] = row["status"]
-            if row["status"] != "completed" or not row.get("youtube_video_id"):
-                continue
-            response = requests.get(self.url.rsplit("/", 1)[0] + "/ftc_match_videos",
-                params={"select": "match_id,ftc_matches!inner(id)",
-                        "youtube_video_id": "eq." + row["youtube_video_id"],
-                        "ftc_matches.season_year": f"eq.{row['season_year']}",
-                        "ftc_matches.event_code": "eq." + row["event_code"],
-                        "limit": 1},
-                headers={**self.headers, "Prefer": "count=exact"}, timeout=30)
-            if not response.ok:
-                raise RuntimeError(f"Publication status API returned HTTP {response.status_code}")
-            total = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
-            if not total.isdigit():
-                raise RuntimeError("Publication status count unavailable")
-            row["published_recordings"] = int(total)
-            if int(total):
-                row["display_status"] = "published"
+            if row["status"] == "completed" and row.get("youtube_video_id"):
+                groups.setdefault(row["season_year"], []).append(row)
+
+        for year, jobs in groups.items():
+            ids = sorted({row["youtube_video_id"] for row in jobs})
+            counts = Counter()
+            for i in range(0, len(ids), 50):
+                params = {
+                    "select": "youtube_video_id,ftc_matches!inner(event_code)",
+                    "youtube_video_id": "in.(" + ",".join(json.dumps(v) for v in ids[i:i+50]) + ")",
+                    "ftc_matches.season_year": f"eq.{year}",
+                    "order": "id.asc",
+                    "limit": 500,
+                    "offset": 0,
+                }
+                while True:
+                    response = requests.get(self.url.rsplit("/", 1)[0] + "/ftc_match_videos",
+                        params=params, headers={**self.headers, "Prefer": "count=exact"}, timeout=30)
+                    if not response.ok:
+                        raise RuntimeError(f"Publication status API returned HTTP {response.status_code}")
+                    batch = response.json()
+                    total = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
+                    if not total.isdigit():
+                        raise RuntimeError("Publication status count unavailable")
+                    for video in batch:
+                        counts[(video["youtube_video_id"], video["ftc_matches"]["event_code"])] += 1
+                    params["offset"] += len(batch)
+                    if params["offset"] >= int(total):
+                        break
+                    if not batch:
+                        raise RuntimeError("Publication status pagination incomplete")
+            for row in jobs:
+                count = counts[(row["youtube_video_id"], row["event_code"])]
+                row["published_recordings"] = count
+                if count:
+                    row["display_status"] = "published"
 
     def _patch(self, filters, values):
         rows = self._request("PATCH", filters, {**values, "updated_at": now().isoformat()})
