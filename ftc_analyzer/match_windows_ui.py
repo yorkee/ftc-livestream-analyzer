@@ -152,6 +152,24 @@ def review_windows(windows, season, event, url, key, report=None):
     rows = st.session_state[state]
     with st.expander("Manual Review & Correction" if report is None else "Correct verification results", expanded=report is not None):
         st.caption("Confirm playback yourself before marking a recording played. Original OCR evidence is preserved.")
+        from ftc_analyzer.first_assisted import suggest_corrections, apply_correction
+        official = st.session_state.get(key + "_official")
+        if official and official[0] == (int(season), event, url):
+            suggestions = suggest_corrections(rows, official[1], season, event, video_id(url))
+            if suggestions:
+                st.write("FIRST-assisted identity corrections")
+                st.dataframe(pd.DataFrame([{**item, "row": item["row"] + 1} for item in suggestions]), use_container_width=True)
+                st.caption("Review candidates retain their original gameplay eligibility. Confirm playback manually to recover excluded windows.")
+                high = [item for item in suggestions if item["confidence"] == "high"]
+                if st.button("Apply all high-confidence corrections", disabled=not high, key=prefix + "_bulk_" + str(report is not None)):
+                    for item in high:
+                        rows[item["row"]] = apply_correction(rows[item["row"]], item)
+                    st.rerun()
+                choice = st.selectbox("Suggested correction", range(len(suggestions)), format_func=lambda i: f"Row {suggestions[i]['row']+1}: Q{suggestions[i]['match_number']}", key=prefix + "_suggest_" + str(report is not None))
+                if st.button("Apply selected identity correction", key=prefix + "_apply_suggest_" + str(report is not None)):
+                    item = suggestions[choice]
+                    rows[item["row"]] = apply_correction(rows[item["row"]], item)
+                    st.rerun()
         table_revision = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
         st.caption("Check the Edit box beside one recording to open its correction form below.")
         table = pd.DataFrame([
@@ -342,6 +360,7 @@ def render_verification(username, token, context=None, key="verify"):
             v = video_id(url)
             with st.spinner("Retrieving official FIRST results..."):
                 official = fetch_official_matches(season, event, username, token)
+                st.session_state[key + "_official"] = ((int(season), event, url), official)
                 report = verify_windows(windows, official, season, event, v)
             st.session_state[report_key] = (identity, report)
         except Exception as exc:
@@ -352,6 +371,7 @@ def render_verification(username, token, context=None, key="verify"):
         counts = Counter(r["verification_status"] for r in report)
         for col, status in zip(st.columns(4), ("verified", "ocr_validated", "review", "excluded")):
             col.metric(status.replace("_", " ").title(), counts[status])
+        st.dataframe(pd.DataFrame([{"row": i+1, "match": r.get("match_number"), "phase": r.get("match_phase"), "status": r.get("verification_status"), "reason": r.get("verification_reason"), "official teams": r.get("official_teams")} for i,r in enumerate(report) if r.get("verification_status") not in ("verified", "ocr_validated")]), use_container_width=True)
         review_windows(source_windows, season, event, url, key, report=report)
         st.caption("After applying a correction, press Verify against FIRST again to refresh the results.")
         st.download_button("Download verification report", json.dumps(report, indent=2),
