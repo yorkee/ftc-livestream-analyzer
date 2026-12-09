@@ -70,26 +70,49 @@ class CompetitionQueue:
         return rows
 
     def _publication_counts(self, rows):
+        import json
+        from collections import Counter
+
+        groups = {}
         for row in rows:
             row["published_recordings"] = 0
             row["display_status"] = row["status"]
-            if row["status"] != "completed" or not row.get("youtube_video_id"):
-                continue
-            response = requests.get(self.url.rsplit("/", 1)[0] + "/ftc_match_videos",
-                params={"select": "match_id,ftc_matches!inner(id)",
-                        "youtube_video_id": "eq." + row["youtube_video_id"],
-                        "ftc_matches.season_year": f"eq.{row['season_year']}",
-                        "ftc_matches.event_code": "eq." + row["event_code"],
-                        "limit": 1},
-                headers={**self.headers, "Prefer": "count=exact"}, timeout=30)
-            if not response.ok:
-                raise RuntimeError(f"Publication status API returned HTTP {response.status_code}")
-            total = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
-            if not total.isdigit():
-                raise RuntimeError("Publication status count unavailable")
-            row["published_recordings"] = int(total)
-            if int(total):
-                row["display_status"] = "published"
+            if row["status"] == "completed" and row.get("youtube_video_id"):
+                groups.setdefault(row["season_year"], []).append(row)
+
+        for year, jobs in groups.items():
+            ids = sorted({row["youtube_video_id"] for row in jobs})
+            counts = Counter()
+            for i in range(0, len(ids), 50):
+                params = {
+                    "select": "youtube_video_id,ftc_matches!inner(event_code)",
+                    "youtube_video_id": "in.(" + ",".join(json.dumps(v) for v in ids[i:i+50]) + ")",
+                    "ftc_matches.season_year": f"eq.{year}",
+                    "order": "id.asc",
+                    "limit": 500,
+                    "offset": 0,
+                }
+                while True:
+                    response = requests.get(self.url.rsplit("/", 1)[0] + "/ftc_match_videos",
+                        params=params, headers={**self.headers, "Prefer": "count=exact"}, timeout=30)
+                    if not response.ok:
+                        raise RuntimeError(f"Publication status API returned HTTP {response.status_code}")
+                    batch = response.json()
+                    total = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
+                    if not total.isdigit():
+                        raise RuntimeError("Publication status count unavailable")
+                    for video in batch:
+                        counts[(video["youtube_video_id"], video["ftc_matches"]["event_code"])] += 1
+                    params["offset"] += len(batch)
+                    if params["offset"] >= int(total):
+                        break
+                    if not batch:
+                        raise RuntimeError("Publication status pagination incomplete")
+            for row in jobs:
+                count = counts[(row["youtube_video_id"], row["event_code"])]
+                row["published_recordings"] = count
+                if count:
+                    row["display_status"] = "published"
 
     def _patch(self, filters, values):
         rows = self._request("PATCH", filters, {**values, "updated_at": now().isoformat()})
@@ -140,7 +163,8 @@ class CompetitionQueue:
 
 
 def process_job(queue, selected, data_dir, interval=10, max_height=720,
-                notify=lambda p, s: None, preview=lambda rows, windows, stats: None):
+                notify=lambda p, s: None, preview=lambda rows, windows, stats: None,
+                *, auto_publication=True, username="", token=""):
     """Checkpoint raw OCR locally; never publish unverified matches."""
     import json
     import re
@@ -150,6 +174,7 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
     from .video_ocr import download_video, extract_frames, run_ocr, build_observed_match_windows, save_ocr_results, OCR_VERSION
     video_id = selected.get("youtube_video_id") or ""
     job = queue.claim(selected)
+    summary = None
     try:
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             raise ValueError("Job needs a valid normalized YouTube ID.")
@@ -165,19 +190,29 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         def report(p, message):
             queue.progress(job, p)
             notify(p, message)
-        report(5, "Downloading or reusing recording")
-        # Existing downloader validates the expected filename and reuses completed files.
-        path = download_video("https://www.youtube.com/watch?v=" + video_id, video_id,
-                              cache / "videos", max_height, 0, None)
-        report(25, "Capturing or reusing frames")
+        report(5, "Checking cached frames")
         manifest = cache / "frames.json"
         frames = json.loads(manifest.read_text()) if manifest.exists() else []
         if not frames or not all(Path(f["frame_path"]).is_file() for f in frames):
+            path = download_video("https://www.youtube.com/watch?v=" + video_id, video_id,
+                                  cache / "videos", max_height, 0, None)
+            report(25, "Capturing frames")
             checkpoint = cache / f"checkpoint_ocr_v{OCR_VERSION}.json"
             checkpoint.unlink(missing_ok=True)
             frames = extract_frames(path, cache / "frames", interval, start_offset_seconds=0,
                                     duration_seconds=None)
+            captured = sorted((cache / "frames").glob("frame_*.jpg"))
+            if not frames or len(captured) != len(frames) or not all(Path(f["frame_path"]).is_file() and Path(f["frame_path"]).stat().st_size > 0 for f in frames):
+                raise RuntimeError("Incomplete frame extraction; downloaded video retained")
             atomic(manifest, frames)
+            # Only remove the exact queue-owned download after the manifest is saved.
+            try:
+                if path.parent.resolve() == (cache / "videos").resolve() and not path.is_symlink():
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                import logging
+                logging.getLogger(__name__).warning("Queue job %s video cleanup failed: %s", job["id"], exc)
+                notify(25, "Frames saved; video cleanup failed (see log)")
         checkpoint = cache / f"checkpoint_ocr_v{OCR_VERSION}.json"
         rows = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
         if len(rows) > len(frames) or any(r["frame_index"] != f["frame_index"]
@@ -240,20 +275,28 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         summary = {"frames": len(frames), "ocr_rows": len(rows), "candidate_windows": len(windows),
                    "failed_frames": stats["failed"], "frames_with_ocr_errors": stats["frames_with_ocr_errors"], "ocr_version": OCR_VERSION, "artifact_dir": str(root / "ocr"),
                    "published": False, "interval_seconds": interval, "max_height": max_height}
+        if auto_publication:
+            from .queue_publication import auto_publish
+            summary["publication_status"] = "pending"
+            summary.update(auto_publish(job, windows, root / "ocr", report, username, token))
+            summary["publication_status"] = "published"
         queue.finish(job, summary=summary)
-        notify(100, "Completed; results saved locally")
+        notify(100, "Completed")
         return summary
     except Exception as exc:
         traceback.print_exc()
+        if summary and summary.get("publication_status") == "pending":
+            summary["publication_status"] = "failed_or_uncertain"
         try:
-            queue.finish(job, error=f"{type(exc).__name__}: {exc}")
+            queue.finish(job, summary=summary, error=f"{type(exc).__name__}: {exc}")
         except Exception:
             traceback.print_exc()
         raise
 
 
 def process_batch(queue, jobs, data_dir, interval=10, max_height=720,
-                  notify=lambda job, p, message: None, processor=process_job):
+                  notify=lambda job, p, message: None, processor=process_job, *,
+                  auto_publication=True, username="", token=""):
     """Process a fixed snapshot once; isolate failures and retain local artifacts."""
     outcomes = []
     seen = set()
@@ -266,8 +309,9 @@ def process_batch(queue, jobs, data_dir, interval=10, max_height=720,
             outcomes.append({**outcome, "status": "skipped"})
             continue
         try:
+            options = dict(auto_publication=auto_publication, username=username, token=token) if processor is process_job else {}
             summary = processor(queue, job, data_dir, interval, max_height,
-                                lambda p, message: notify(job, p, message))
+                                lambda p, message: notify(job, p, message), **options)
             outcomes.append({**outcome, "status": "completed", "summary": summary})
         except QueueConflict as exc:
             outcomes.append({**outcome, "status": "skipped", "error": str(exc)})
