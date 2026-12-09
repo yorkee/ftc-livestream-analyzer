@@ -258,7 +258,7 @@ def review_windows(windows, season, event, url, key, report=None):
     return rows
 
 
-def render_publication(report, season, event, url, key, job_id=None):
+def render_publication(report, season, event, url, key, job_id=None, queue_job=None):
     import os
     import requests
     from ftc_analyzer.match_verification import video_id
@@ -271,6 +271,9 @@ def render_publication(report, season, event, url, key, job_id=None):
         st.info("Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the Streamlit server.")
         return
     if not eligible:
+        return
+    if queue_job and any(r.get("verification_status") not in ("verified", "ocr_validated", "excluded", "duplicate") for r in report):
+        st.warning("Resolve remaining verification issues before publishing the queue job.")
         return
     payload = dict(p_season_year=int(season), p_event_code=event, p_youtube_video_id=video_id(url),
                    p_windows=eligible, p_processing_job_id=job_id)
@@ -304,10 +307,23 @@ def render_publication(report, season, event, url, key, job_id=None):
     if preview.get("review_count"):
         st.warning("The database applies additional identity and gameplay checks. Resolve rejected recordings before publishing this batch.")
     confirmed = st.checkbox("I reviewed this preview and authorize database writes", key=key+"_confirm_"+fingerprint)
-    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or bool(preview.get("review_count")) or not preview.get("insert_count")):
+    def complete_counts(result):
+        counts = [result.get(k) for k in ("insert_count", "skip_count", "review_count")]
+        return all(type(n) is int and n >= 0 for n in counts) and counts[2] == 0 and sum(counts) == len(eligible)
+    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or not complete_counts(preview) or (not queue_job and not preview.get("insert_count"))):
         try:
-            st.session_state[result_key] = (fingerprint, call(False))
-        except (requests.RequestException, ValueError) as exc:
+            actual = call(False) if preview.get("insert_count") else preview
+            if not complete_counts(actual):
+                raise ValueError("Publication counts incomplete")
+            if queue_job:
+                from .competition_queue import CompetitionQueue
+                summary = dict(queue_job.get("result_summary") or {})
+                summary.pop("publication_error", None)
+                summary.update(published=True, publication_status="published", verification_counts=dict(Counter(r["verification_status"] for r in report)), insert_count=actual["insert_count"], skip_count=actual["skip_count"])
+                CompetitionQueue().record_publication(queue_job, summary)
+                st.session_state.pop("queue_page_cache", None)
+            st.session_state[result_key] = (fingerprint, actual)
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
             st.error(f"Publication failed or outcome uncertain: {exc}. Run a new preview before retrying.")
     result = st.session_state.get(result_key)
     if result and result[0] == fingerprint:
@@ -377,7 +393,7 @@ def render_verification(username, token, context=None, key="verify"):
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json", key=key + "_download")
         st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
-        render_publication(report, season, event, url, key, context.get("job_id") if context else None)
+        render_publication(report, season, event, url, key, context.get("job_id") if context else None, context.get("queue_job") if context else None)
 
 
 def render_windows_import(username="", token=""):

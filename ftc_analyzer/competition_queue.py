@@ -34,7 +34,7 @@ class CompetitionQueue:
     def list_jobs(self, status=None, limit=200, offset=0):
         params = {"select": "*", "order": "priority.desc,created_at.asc,id.asc",
                   "limit": limit, "offset": offset}
-        if status in ("completed", "published"):
+        if status in ("completed", "published", "not_validated"):
             params.update(status="eq.completed", offset=0, limit=200)
             rows = []
             while True:
@@ -113,6 +113,8 @@ class CompetitionQueue:
                 row["published_recordings"] = count
                 if count:
                     row["display_status"] = "published"
+                else:
+                    row["display_status"] = "not_validated"
 
     def _patch(self, filters, values):
         rows = self._request("PATCH", filters, {**values, "updated_at": now().isoformat()})
@@ -152,6 +154,11 @@ class CompetitionQueue:
                                  result_summary=summary, completed_at=now().isoformat(),
                                  locked_by=None, locked_at=None, lease_expires_at=None)
 
+    def record_publication(self, job, summary, error=None):
+        return self._patch({"id": f"eq.{job['id']}", "status": "eq.completed",
+                            "updated_at": "eq." + job["updated_at"]},
+                           {"result_summary": summary, "last_error": str(error)[:4000] if error else None})
+
     def retry(self, job):
         if job["status"] != "failed" or job["attempts"] >= 5:
             raise QueueConflict("Only failed jobs below the attempt limit can be retried.")
@@ -175,6 +182,7 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
     video_id = selected.get("youtube_video_id") or ""
     job = queue.claim(selected)
     summary = None
+    completed_job = None
     try:
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             raise ValueError("Job needs a valid normalized YouTube ID.")
@@ -275,18 +283,26 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
         summary = {"frames": len(frames), "ocr_rows": len(rows), "candidate_windows": len(windows),
                    "failed_frames": stats["failed"], "frames_with_ocr_errors": stats["frames_with_ocr_errors"], "ocr_version": OCR_VERSION, "artifact_dir": str(root / "ocr"),
                    "published": False, "interval_seconds": interval, "max_height": max_height}
+        summary["publication_status"] = "not_validated"
+        completed_job = queue.finish(job, summary=summary)
         if auto_publication:
             from .queue_publication import auto_publish
-            summary["publication_status"] = "pending"
-            summary.update(auto_publish(job, windows, root / "ocr", report, username, token))
-            summary["publication_status"] = "published"
-        queue.finish(job, summary=summary)
-        notify(100, "Completed")
+            try:
+                summary.update(auto_publish(completed_job, windows, root / "ocr", notify, username, token))
+                summary["publication_status"] = "published"
+            except Exception as exc:
+                traceback.print_exc()
+                summary["publication_error"] = f"{type(exc).__name__}: {exc}"
+                queue.record_publication(completed_job, summary, summary["publication_error"])
+                notify(100, "Not Validated Yet")
+                return summary
+            queue.record_publication(completed_job, summary)
+        notify(100, "Published" if summary["published"] else "Not Validated Yet")
         return summary
     except Exception as exc:
         traceback.print_exc()
-        if summary and summary.get("publication_status") == "pending":
-            summary["publication_status"] = "failed_or_uncertain"
+        if completed_job is not None:
+            raise
         try:
             queue.finish(job, summary=summary, error=f"{type(exc).__name__}: {exc}")
         except Exception:

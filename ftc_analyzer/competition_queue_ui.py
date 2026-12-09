@@ -7,9 +7,9 @@ from .competition_queue import CompetitionQueue, process_job, process_batch
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
-    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published means at least one recording exists in Supabase.")
+    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published means at least one match recording for this season, event and video exists in Supabase.")
     auto_publication = st.checkbox("Automatically validate and publish queue jobs", value=True)
-    status = st.selectbox("Job status", ["All", "pending", "completed", "published", "processing", "failed"])
+    status = st.selectbox("Job status", ["All", "pending", "not_validated", "published", "processing", "failed"])
     page = st.number_input("Queue page", min_value=1, value=1, step=1)
     refresh = st.button("Refresh queue")
     try:
@@ -80,7 +80,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     job = selected_rows[0]
     selected = job["id"]
     st.write(f"Selected: #{selected} · {job['event_name']}")
-    st.caption(f"Status: {job['display_status']} · {job['published_recordings']} published recordings")
+    st.caption(f"Status: {job['display_status'].replace('not_validated', 'Not Validated Yet')} · {job['published_recordings']} published recordings")
     if job.get("last_error"):
         st.error(job["last_error"])
     if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published")):
@@ -93,6 +93,9 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         if available:
             folder = st.selectbox("Saved attempt", available, format_func=lambda p: p.parent.name, key=f"artifact_attempt_{selected}")
         raw = folder / "results.json"
+        saved_report = folder / "verification_report.json"
+        if saved_report.is_file():
+            st.download_button("Download previous verification report", saved_report.read_bytes(), file_name="verification_report.json", key=f"report_{selected}")
         if raw.is_file():
             st.download_button("Download saved OCR results", raw.read_bytes(), file_name="results.json", mime="application/json", key=f"raw_{selected}")
         path = folder / "windows.json"
@@ -101,13 +104,15 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
             return
         try:
             windows = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(windows, list) or not windows or any(not isinstance(w, dict) or w.get("event_code") != job["event_code"] or w.get("season_year") != job["season_year"] or w.get("youtube_video_id") != job["youtube_video_id"] for w in windows):
+                raise ValueError("Saved windows do not match queue identity")
             render_match_windows(windows, job["video_url"], f"queue_{selected}_{job['attempts']}")
             st.download_button("Download saved windows", path.read_bytes(), file_name="windows.json", mime="application/json", key=f"windows_{selected}")
-            if job["status"] in ("completed", "failed"):
-                st.subheader("Verify match windows")
+            if job["status"] == "completed":
+                st.subheader("Review / Resume — Verify match windows")
                 # Publication can occur inside verification; do not reuse this snapshot on the next rerun.
                 st.session_state.pop("queue_page_cache", None)
-                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"], "job_id": selected}, key=f"queue_verify_{selected}_{folder.parent.name}")
+                render_verification(username, token, {"windows": windows, "season": int(job["season_year"]), "event": job["event_code"], "url": job["video_url"], "job_id": selected, "queue_job": job, "artifact_dir": folder}, key=f"queue_verify_{selected}_{folder.parent.name}")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             st.warning(f"Could not read candidate match windows: {type(exc).__name__}")
     if job["status"] in ("completed", "failed"):
