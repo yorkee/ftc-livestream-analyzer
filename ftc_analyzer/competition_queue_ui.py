@@ -7,7 +7,7 @@ from .competition_queue import CompetitionQueue, process_job, process_batch
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
-    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published requires a successful publication result, not merely existing recordings.")
+    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published means at least one match recording for this season, event and video exists in Supabase.")
     auto_publication = st.checkbox("Automatically validate and publish queue jobs", value=True)
     status = st.selectbox("Job status", ["All", "pending", "not_validated", "published", "processing", "failed"])
     page = st.number_input("Queue page", min_value=1, value=1, step=1)
