@@ -111,8 +111,7 @@ class CompetitionQueue:
             for row in jobs:
                 count = counts[(row["youtube_video_id"], row["event_code"])]
                 row["published_recordings"] = count
-                summary = row.get("result_summary") or {}
-                if count and summary.get("published") is True:
+                if count:
                     row["display_status"] = "published"
                 else:
                     row["display_status"] = "not_validated"
