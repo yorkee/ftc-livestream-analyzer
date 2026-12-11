@@ -126,10 +126,13 @@ def supervise():
             state = status.stdout.strip() if status.returncode == 0 else "unknown"
         except (OSError, subprocess.TimeoutExpired):
             state = "unknown"
-        if state in ("was_live", "post_live", "not_live"):
-            print("Broadcast ended; checkpoint retained for archived batch reconciliation.", flush=True)
+        if code == 0 and run and (run / "archive_complete.json").exists():
+            print("Archived broadcast recovery complete.", flush=True)
             return
-        if code == 0 and state != "is_live":
+        if state == "not_live":
+            print("Not a livestream; checkpoint retained.", flush=True)
+            return
+        if code == 0 and state not in ("is_live", "was_live", "post_live"):
             print("Capture ended; broadcast status uncertain. Retained checkpoint.", flush=True)
             return
         delay = (10, 30, 60, 120)[min(failures, 3)]
