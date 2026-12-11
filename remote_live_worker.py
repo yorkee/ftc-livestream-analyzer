@@ -37,8 +37,11 @@ class API:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--project-ref", required=True)
+    p.add_argument("--delay", type=int, default=0, help="Startup delay in seconds for remote captures")
     p.add_argument("--output", type=Path, default=Path("data/remote_live"))
     args = p.parse_args()
+    if args.delay < 0:
+        p.error("--delay must be nonnegative")
     from dotenv import load_dotenv
     load_dotenv()
     url = os.environ["SUPABASE_URL"]
@@ -120,7 +123,7 @@ def main():
                                 root.mkdir(parents=True, exist_ok=True)
                                 seen.clear()
                                 cmd = [sys.executable, str(Path(__file__).with_name("live_capture.py")),
-                                       command["youtube_url"], "--output", str(root),
+                                       command["youtube_url"], "--output", str(root), "--delay", str(args.delay),
                                        "--season", str(command["season"]), "--event", command["event_code"]]
                                 if command["offset_seconds"]:
                                     cmd += ["--offset", str(command["offset_seconds"])]
