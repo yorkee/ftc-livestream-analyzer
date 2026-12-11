@@ -1,4 +1,4 @@
-"""Manually launched Linux worker. Collection only; publication modes fail closed."""
+"""Manually launched Linux worker. Remote collection and publication."""
 import argparse
 import hashlib
 import json
@@ -54,7 +54,7 @@ def main():
     session = None
     version = -1
     root = None
-    seen = set()
+    seen = {}
     state = "idle"
     error = None
     quit_requested = False
@@ -70,17 +70,35 @@ def main():
         if root is None or session is None:
             return
         for path in root.rglob("detected_matches.jsonl"):
+            audits = {}
+            audit = path.with_name("publication.jsonl")
+            if audit.exists():
+                for line in audit.read_text().splitlines():
+                    try:
+                        entry = json.loads(line)
+                        audit_key = hashlib.sha256(json.dumps(entry["record"], sort_keys=True).encode()).hexdigest()
+                        audits[audit_key] = entry
+                    except (ValueError, KeyError, TypeError):
+                        continue
             with path.open(encoding="utf-8") as stream:
                 for line in stream:
                     if not line.endswith("\n"):
                         continue
                     record = json.loads(line)
                     key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
-                    if key in seen:
+                    entry = audits.get(key)
+                    status = entry["status"] if entry else "pending"
+                    result = {k: v for k, v in entry.items() if k != "record"} if entry else None
+                    # The isolated schema represents successful dry runs as review.
+                    if status == "preview":
+                        status = "review"
+                    fingerprint = json.dumps(result, sort_keys=True)
+                    if seen.get(key) == fingerprint:
                         continue
                     api.call("results", "POST", body={"session_id": session, "record_key": key,
-                        "detection": record, "publication_status": "pending"}, upsert=True)
-                    seen.add(key)
+                        "detection": record, "publication_status": status, "publication_result": result,
+                        "updated_at": now()}, upsert=True)
+                    seen[key] = fingerprint
 
     def stop(outcome):
         nonlocal proc, session, root
@@ -109,8 +127,8 @@ def main():
                     error = None
                     state = "idle"
                     if command["desired_state"] == "running":
-                        if command["publication_mode"] != "disabled":
-                            state, error = "failed", "Only disabled publication mode is implemented"
+                        if command["publication_mode"] not in ("disabled", "preview", "automatic"):
+                            state, error = "failed", "Unknown publication mode"
                         else:
                             existing = api.call("sessions", filters={"command_version": "eq." + str(incoming)})
                             if existing:
@@ -127,6 +145,10 @@ def main():
                                        "--season", str(command["season"]), "--event", command["event_code"]]
                                 if command["offset_seconds"]:
                                     cmd += ["--offset", str(command["offset_seconds"])]
+                                if command["publication_mode"] == "automatic":
+                                    cmd.append("--auto-publish")
+                                elif command["publication_mode"] == "preview":
+                                    cmd.append("--preview-publish")
                                 proc = subprocess.Popen(cmd, start_new_session=True)
                                 state = "starting"
                     version = incoming
