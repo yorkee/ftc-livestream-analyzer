@@ -95,6 +95,8 @@ def capture():
     if os.environ.get("FTC_LIVE_SESSION"):
         atomic_json(Path(os.environ["FTC_LIVE_SESSION"]) / "active.json", {"run": str(run.resolve())})
     base = ["yt-dlp", "--no-playlist", "-f", "bv[height<=720]"]
+    archived = False
+    archive_start = 0
     if not a.simulate_live:
         print("Waiting for broadcast...", flush=True)
         try:
@@ -104,8 +106,16 @@ def capture():
                 capture_output=False, stdout=subprocess.PIPE, text=True, check=True, timeout=90)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             raise CaptureInterrupted(f"Broadcast probe failed: {exc}") from exc
-        if status.stdout.strip() != "is_live":
-            raise SystemExit(f"Expected active livestream, got {status.stdout!r}")
+        state = status.stdout.strip()
+        if state == "was_live":
+            archived = True
+            archive_start = a.offset if a.offset is not None else a.start
+            delay = 0
+            print(f"Recovering ended broadcast from video second {archive_start}", flush=True)
+        elif state == "post_live":
+            raise CaptureInterrupted("Broadcast archive is still processing")
+        elif state != "is_live":
+            raise SystemExit(f"Expected active or archived livestream, got {state!r}")
     print(f"Waiting {delay} seconds", flush=True)
     time.sleep(delay)
     jobs = queue.Queue(maxsize=120)
@@ -280,15 +290,16 @@ def capture():
     with tempfile.TemporaryDirectory(prefix="ftc-live-segment-") as temp:
         try:
             with (run / "yt-dlp.log").open("w") as dl, (run / "ffmpeg.log").open("w") as log, (run / "frames.jsonl").open("w") as manifest:
-                if a.simulate_live:
+                if a.simulate_live or archived:
                     resolved = subprocess.run(
                         base + ["-g", "--", a.url],
-                        stdout=subprocess.PIPE, stderr=dl, text=True, check=True)
+                        stdout=subprocess.PIPE, stderr=dl, text=True, check=True, timeout=90)
                     urls = resolved.stdout.strip().splitlines()
                     if len(urls) != 1 or not urls[0].startswith(("https://", "http://")):
                         raise RuntimeError("Expected one direct video URL")
-                    input_args = ["-re", "-ss", str(a.start), "-i", urls[0]]
-                    print(f"Starting simulation at video second {a.start}", flush=True)
+                    seek = archive_start if archived else a.start
+                    input_args = ([] if archived else ["-re"]) + ["-ss", str(seek), "-i", urls[0]]
+                    print(f"Starting {'archive recovery' if archived else 'simulation'} at video second {seek}", flush=True)
                 else:
                     if a.offset is not None:
                         origin_file = run / "offset_origin.json"
@@ -302,7 +313,7 @@ def capture():
                     input_args = ["-i", "pipe:0"]
                 decoder = subprocess.Popen(
                     ["ffmpeg", "-hide_banner", "-nostdin"] + input_args +
-                    ["-vf", (f"select=gte(t\\,{a.start})," if a.start and not a.simulate_live else "") + f"fps=1/{a.interval},showinfo", "-q:v", "2"] +
+                    ["-vf", (f"select=gte(t\\,{a.start})," if a.start and not a.simulate_live and not archived else "") + f"fps=1/{a.interval},showinfo", "-q:v", "2"] +
                     (["-t", str(a.duration)] if a.duration else []) +
                     ["-fps_mode", "passthrough", "-atomic_writing", "1", str(run / "frame_%08d.jpg")],
                     stdin=source.stdout if source else subprocess.DEVNULL,
@@ -367,7 +378,7 @@ def capture():
                         seen_frame = True
                         index = int(m.group(1))
                         pts = float(m.group(2))
-                        if a.offset is not None and origin is None:
+                        if a.offset is not None and not archived and origin is None:
                             origin = json.loads(origin_file.read_text())["offset_seconds"]
                             first_pts = pts
                             print(f"Fragment origin: {origin}s; first decoder PTS: {pts}s", flush=True)
@@ -375,7 +386,7 @@ def capture():
                             "frame_path": str(run / f"frame_{index+1:08d}.jpg"),
                             "decoder_pts_seconds": pts,
                             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
-                            "timestamp_seconds": (origin + pts - first_pts) if a.offset is not None else (a.start if a.simulate_live else 0) + pts,
+                            "timestamp_seconds": archive_start + pts if archived else (origin + pts - first_pts) if a.offset is not None else (a.start if a.simulate_live else 0) + pts,
                             "video_origin_verified": False})
                     deliver()
                     # OCR backpressure is not a network stall.
@@ -387,7 +398,7 @@ def capture():
                     raise CaptureInterrupted(f"FFmpeg exited {code}; inspect {run}")
                 if source and not a.duration and source.wait(timeout=15) != 0:
                     raise CaptureInterrupted(f"yt-dlp failed; inspect {run}")
-        except subprocess.TimeoutExpired as exc:
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             raise CaptureInterrupted(f"Source did not exit; inspect {run}") from exc
         finally:
             for proc in (decoder, source):
@@ -411,6 +422,10 @@ def capture():
                 publication_thread.join()
     if errors:
         raise RuntimeError(f"OCR failed: {errors}")
+    if archived:
+        if not seen_frame:
+            raise CaptureInterrupted("Archive recovery produced no frames")
+        atomic_json(run / "archive_complete.json", {"video_id": video_id})
     print(f"Capture ended: {run}. Verify timestamp origin before using links.")
 
 
