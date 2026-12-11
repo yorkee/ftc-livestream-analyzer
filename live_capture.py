@@ -58,7 +58,9 @@ def capture():
     p.add_argument("--output", type=Path, default=Path("data/live_probe"))
     p.add_argument("--no-ocr", action="store_true")
     p.add_argument("--keep-frames", action="store_true")
-    p.add_argument("--auto-publish", action="store_true")
+    publication = p.add_mutually_exclusive_group()
+    publication.add_argument("--auto-publish", action="store_true")
+    publication.add_argument("--preview-publish", action="store_true")
     p.add_argument("--season", type=int)
     p.add_argument("--event")
     p.add_argument("--no-recovery", action="store_true")
@@ -67,9 +69,9 @@ def capture():
         a.offset = None
     if a.offset is not None and (a.offset < 0 or a.simulate_live or a.start):
         p.error("--offset requires real live capture and cannot be combined with --start")
-    if a.auto_publish and (a.simulate_live or a.no_ocr or not a.season or not re.fullmatch(r"[A-Z0-9]+", a.event or "")):
+    if (a.auto_publish or a.preview_publish) and (a.simulate_live or a.no_ocr or not a.season or not re.fullmatch(r"[A-Z0-9]+", a.event or "")):
         p.error("--auto-publish requires real live OCR, --season and --event")
-    if a.auto_publish:
+    if a.auto_publish or a.preview_publish:
         from dotenv import load_dotenv
         from ftc_analyzer.publication import Publisher
         load_dotenv()
@@ -122,6 +124,8 @@ def capture():
                         preview = publisher.publish([record], dry_run=True)
                         if preview.get("review_count"):
                             result = {"status": "review", "preview": preview}
+                        elif a.preview_publish:
+                            result = {"status": "preview", "preview": preview}
                         else:
                             result = {"status": "published", "result": publisher.publish([record], dry_run=False)}
                         break
@@ -134,7 +138,7 @@ def capture():
                 print("PUBLICATION", result["status"], record["match_number"], flush=True)
 
     publication_thread = None
-    if a.auto_publish:
+    if a.auto_publish or a.preview_publish:
         publication_thread = threading.Thread(target=publish_worker, daemon=True)
         publication_thread.start()
 
@@ -225,13 +229,13 @@ def capture():
                                     "detected_at_utc": datetime.now(timezone.utc).isoformat(),
                                     "frame_url": f"https://www.youtube.com/watch?v={video_id}&t={max(0, int(row['timestamp_seconds']))}s",
                                 }
-                                if a.auto_publish:
+                                if a.auto_publish or a.preview_publish:
                                     record.update(season_year=a.season, event_code=a.event, youtube_video_id=video_id,
                                                   verification_status="ocr_validated", eligible_for_verification=True,
                                                   window_classification="played", publication_eligible=True)
                                 matches.write(json.dumps(record) + "\n")
                                 matches.flush()
-                                if a.auto_publish:
+                                if a.auto_publish or a.preview_publish:
                                     publish_jobs.put(record.copy())
                                 emitted.append(start)
                                 print(f'MATCH DETECTED {window["match_number"]} start={format_timestamp(start)} red={list(red)} blue={list(blue)} anchor={window["start_estimate_method"]}', flush=True)
