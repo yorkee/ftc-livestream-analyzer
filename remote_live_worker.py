@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
@@ -128,26 +129,39 @@ def main():
                     version = incoming
                 sync()
                 stats, seconds = {}, None
-                if root:
-                    checkpoints = list(root.rglob("checkpoint.json"))
-                    if checkpoints:
-                        latest = max(checkpoints, key=lambda x: x.stat().st_mtime)
-                        seconds = json.loads(latest.read_text())["timestamp_seconds"]
-                        stats_file = latest.with_name("stats.json")
-                        if stats_file.exists():
-                            stats = json.loads(stats_file.read_text())
-                        state = "running"
+                # Handle process exit before reading optional telemetry.
                 if proc is not None and proc.poll() is not None:
                     code = proc.returncode
                     stop("ended" if code == 0 else "failed")
                     state = "ended" if code == 0 else "failed"
-                    error = None if code == 0 else f"Capture exited {code}"
+                    error = None if code == 0 else f"Capture exited {code}; check whether broadcast is active"
+                if root and proc is not None:
+                    for latest in sorted(root.rglob("checkpoint.json"),
+                                         key=lambda x: x.stat().st_mtime, reverse=True):
+                        try:
+                            checkpoint = json.loads(latest.read_text())
+                            # Supervisor checkpoints wrap the capture checkpoint.
+                            checkpoint = checkpoint.get("last_checkpoint", checkpoint)
+                            if not isinstance(checkpoint, dict):
+                                continue
+                            position = checkpoint.get("timestamp_seconds")
+                            if not isinstance(position, (int, float)) or position < 0:
+                                continue
+                            seconds = position
+                            stats_file = latest.with_name("stats.json")
+                            if stats_file.exists():
+                                stats = json.loads(stats_file.read_text())
+                            state = "running"
+                            break
+                        except (OSError, ValueError, TypeError, AttributeError):
+                            continue
                 api.call("status", "PATCH", {"id": "eq.1"}, {"worker_id": worker_id,
                     "session_id": session, "acknowledged_version": max(0, version),
                     "actual_state": state, "heartbeat_at": now(), "stats": stats,
                     "video_seconds": seconds, "error_message": error})
             except Exception as exc:
-                print("Remote worker error:", type(exc).__name__, flush=True)
+                print("Remote worker error:", type(exc).__name__, str(exc), flush=True)
+                traceback.print_exc()
             time.sleep(5)
     finally:
         stop("stopped")
