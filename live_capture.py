@@ -135,7 +135,7 @@ def capture():
                             time.sleep(5 * (attempt + 1))
                 audit.write(json.dumps({"record": record, **result}) + "\n")
                 audit.flush()
-                print("PUBLICATION", result["status"], record["match_number"], flush=True)
+                print("PUBLICATION", result["status"], record["match_number"], result.get("error", ""), flush=True)
 
     publication_thread = None
     if a.auto_publish or a.preview_publish:
