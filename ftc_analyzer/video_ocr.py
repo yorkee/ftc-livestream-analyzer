@@ -13,6 +13,7 @@ import pytesseract
 from PIL import Image
 from pytesseract import Output
 
+from ftc_analyzer.match_labels import finals_number
 from ftc_analyzer.scoreboard import read_team_slots, stabilize_team_numbers, live_boxes, safe_ocr, OCR_VERSION
 
 
@@ -153,6 +154,8 @@ MATCH_PATTERNS = [
 
 def detect_match_number(text: str) -> int | None:
     normalized = re.sub(r"[|:;,_]", " ", text)
+    if (final := finals_number(normalized)) is not None:
+        return final
     for pattern in MATCH_PATTERNS:
         match = pattern.search(normalized)
         if match:
@@ -308,7 +311,7 @@ def run_ocr(frame_rows: list[dict], known_team_numbers: Iterable[int] | None = N
         return stabilize_team_numbers(results, schedule if enable_schedule else None, enable_voting=enable_voting)
     return results
 
-MATCH_WINDOW_VERSION = "3"
+MATCH_WINDOW_VERSION = "4"
 
 def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) -> list[dict]:
     """Consolidate nearby observations using match identity and teleop anchors."""
@@ -322,6 +325,8 @@ def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) ->
 
     def identity(row):
         text = row.get("ocr_text") or ""
+        if (final := finals_number(text)) is not None:
+            return final, "finals"
         phase = ("playoff" if re.search(r"\b(?:playoff|final|semifinal)\b", text, re.I)
                  else "qualification" if re.search(r"\b(?:qualification|qualifying|qual)\b", text, re.I)
                  else None)
@@ -458,8 +463,8 @@ def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) ->
             and other["team_numbers_seen"] == window["team_numbers_seen"])
         played = lambda other: (not other["needs_review"]
             and other["start_estimate_samples"] >= 2
-            and other["match_phase"] in ("qualification", "playoff"))
-        if phase not in ("qualification", "playoff"):
+            and other["match_phase"] in ("qualification", "playoff", "finals"))
+        if phase not in ("qualification", "playoff", "finals"):
             kind = "practice_candidate"
         elif played(window):
             kind = "played"

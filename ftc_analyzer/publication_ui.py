@@ -6,7 +6,7 @@ import streamlit as st
 from .publication import Publisher, prepare_report
 
 def render_publication():
-    st.caption("Publish verified qualification and OCR-validated playoff windows. Existing database match identities and rosters are required.")
+    st.caption("Publish verified qualification and finals windows, and OCR-validated ordinary playoffs. Existing database match identities and rosters are required.")
     upload = st.file_uploader("Verification report JSON", type=["json"], key="publication_report")
     if upload is None:
         return
@@ -34,7 +34,7 @@ def render_publication():
         st.dataframe(pd.DataFrame(result["results"]), use_container_width=True)
     show(preview[1])
     confirmed = st.checkbox("Publish eligible inserts; review rows remain unpublished", key="confirm_" + identity)
-    if st.button("Publish to Supabase", disabled=not confirmed or not preview[1].get("insert_count")):
+    if st.button("Publish to Supabase", disabled=not confirmed or not (preview[1].get("insert_count") or preview[1].get("update_count"))):
         try:
             result = Publisher().publish(report, dry_run=False)
             st.session_state["publication_result"] = (identity, result)

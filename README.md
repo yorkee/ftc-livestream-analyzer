@@ -77,3 +77,54 @@ The tests create synthetic top/bottom scoreboards and exercise four-team OCR, pe
 ## Quick test mode
 
 Run `streamlit run app.py` as usual. Select Quick test (default: first five minutes), Custom range, or Full video. Enter a start and duration in minutes, then click **Download selected video**, **Capture frames**, and **Run OCR on captured frames** independently. For fast iteration choose a two-second interval and a segment containing actual matches. Downloads are cached by video ID, requested resolution and range; frames and OCR exports also include the interval. Segment timestamps are offset to the original livestream. Actual cut precision depends on the source and FFmpeg. Existing full-video caches from older versions are not automatically reused. Download cancellation, pause/resume and automatic crop calibration are not implemented in this PR.
+
+## Championship finals across division streams
+
+Window V4 recognizes explicit `Finals Match N` / `Finals N` / `Final Match N`
+labels in live and archived OCR. OCR 7 and cached frames/checkpoints are unchanged.
+The displayed final number remains an internal `finals` phase until verified;
+the publication RPC stores it as an official `playoff` match with FIRST's
+`matchNumber` and `series`, under the event's actual parent. The originating
+recording and completed queue job remain attached to the source division.
+
+- Event hierarchy comes from FIRST's season event directory (`divisionCode`).
+  The RPC independently checks the same-season `parent_event_code` in Supabase.
+- Finals must have countdown evidence and an unambiguous completed FIRST
+  playoff result whose explicit finals label, series and four teams match.
+  A missing/ambiguous result or API failure stays in review; never infer the
+  winners or create a third game merely because a series might need one.
+- Either division stream can contain some or all finals. No requirement to
+  find every final in a single recording. The database reuses official match
+  identities and allows other recordings, with existing occurrence deduplication.
+- Live captures record finals immediately. Automatic publication requires FIRST
+  results; if they're not yet posted the audit shows a failure/review and
+  archived batch verification can recover the occurrence. Ordinary live/playoff
+  behavior is unchanged.
+
+### Deployment and recovery
+
+1. In a DEV database with the existing publication RPC/tables, review and apply
+   `sql/championship_finals_publication.sql`. It replaces the existing service-role
+   RPC, retains its signature and uses the existing table constraints. No data
+   migration is required. Do **not** deploy against production until a DEV dry run
+   and publication test pass. Old clients remain compatible; old RPCs reject
+   finals rather than incorrectly publishing them.
+2. Run the Python tests: `python -m unittest discover -s tests -v`.
+   A reduced 91-frame fixture from Woodie Day 2 tests the actual three finals
+   without storing local paths, frames or unrelated OCR text.
+3. For the SQL integration test, use a **new, empty disposable PostgreSQL
+   database**, not DEV/production. Run in order:
+   `tests/sql/finals_fixture.sql`, `sql/championship_finals_publication.sql`,
+   `tests/sql/finals_assertions.sql`. The fixture creates dummy tables/roles.
+4. With FIRST credentials configured on the worker, smoke-test the actual
+   parent playoff payload for season 2026 / `USMISECMP`. Confirm the returned
+   `description`, `matchNumber`, `series` and teams before deploying. The
+   regression uses the official public match-page identities as a fixture,
+   not an authenticated API response.
+5. On the original worker, select completed job #124 and the saved attempt;
+   choose **Rebuild match windows from saved OCR (no download or OCR)**.
+   This writes a separate versioned windows export, leaves the original files
+   intact, and retains the original queue provenance. Alternatively, use
+   Match Windows Viewer > Rebuild from OCR with the saved `results.json`.
+   Verify against FIRST, resolve any outstanding review (e.g. Qualification 60
+   has an independent team OCR mismatch), then preview and publish.

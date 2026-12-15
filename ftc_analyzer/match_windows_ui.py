@@ -183,8 +183,9 @@ def review_windows(windows, season, event, url, key, report=None):
         if report is not None:
             table["status"] = [r.get("verification_status") for r in report]
             table["reason"] = [r.get("verification_reason") for r in report]
+            table["target_event"] = [r.get("target_event_code") or r.get("event_code") for r in report]
             table["official_teams"] = [", ".join(map(str, r.get("official_teams") or [])) for r in report]
-            table = table[["phase", "match", "status", "reason", "teams", "official_teams", "start_seconds", "classification", "corrected", "first_seen", "youtube_link"]]
+            table = table[["phase", "match", "target_event", "status", "reason", "teams", "official_teams", "start_seconds", "classification", "corrected", "first_seen", "youtube_link"]]
         table.insert(0, "Edit", False)
         edited_table = st.data_editor(table, use_container_width=True, height=480,
             key=prefix+("_verified" if report is not None else "")+"_table_"+table_revision, hide_index=True,
@@ -205,8 +206,8 @@ def review_windows(windows, season, event, url, key, report=None):
         form = prefix + ("_verified" if report is not None else "") + str(selected) + revision
         with st.form(form):
             number = st.number_input("Match number", min_value=1, value=max(1,int(row.get("match_number") or 1)))
-            phases = ["qualification", "playoff"]
-            match_phase = st.selectbox("Phase", phases, index=int(row.get("match_phase") == "playoff"))
+            phases = ["qualification", "playoff", "finals"]
+            match_phase = st.selectbox("Phase", phases, index=phases.index(row["match_phase"]) if row.get("match_phase") in phases else 0)
             teams = st.text_input("Four team numbers (comma separated)", value=", ".join(map(str,row.get("team_numbers_seen") or [])))
             start = st.number_input("Start timestamp (seconds)", min_value=0, value=int(row.get("estimated_start_seconds") or row.get("first_seen_seconds") or 0))
             classes = ["played", "waiting", "practice_candidate", "ocr_error_candidate", "needs_review"]
@@ -308,11 +309,11 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
         st.warning("The database applies additional identity and gameplay checks. Resolve rejected recordings before publishing this batch.")
     confirmed = st.checkbox("I reviewed this preview and authorize database writes", key=key+"_confirm_"+fingerprint)
     def complete_counts(result):
-        counts = [result.get(k) for k in ("insert_count", "skip_count", "review_count")]
+        counts = [result.get(k) for k in ("insert_count", "skip_count", "review_count")] + [result.get("update_count", 0)]
         return all(type(n) is int and n >= 0 for n in counts) and counts[2] == 0 and sum(counts) == len(eligible)
-    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or not complete_counts(preview) or (not queue_job and not preview.get("insert_count"))):
+    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or not complete_counts(preview) or (not queue_job and not (preview.get("insert_count") or preview.get("update_count")))):
         try:
-            actual = call(False) if preview.get("insert_count") else preview
+            actual = call(False) if preview.get("insert_count") or preview.get("update_count") else preview
             if not complete_counts(actual):
                 raise ValueError("Publication counts incomplete")
             if queue_job:
@@ -334,8 +335,8 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
 
 
 def render_verification(username, token, context=None, key="verify"):
-    from ftc_analyzer.match_verification import fetch_official_matches, verify_windows, video_id
-    st.caption("Read-only validation: official FIRST qualification verification and OCR-only playoff validation. No OCR or database writes.")
+    from ftc_analyzer.match_verification import fetch_official_matches, verify_with_first, video_id
+    st.caption("Read-only validation: official FIRST qualification and finals verification; OCR-only ordinary playoff validation. No OCR or database writes.")
     try:
         if context is not None:
             windows = context["windows"]
@@ -343,7 +344,7 @@ def render_verification(username, token, context=None, key="verify"):
             st.caption(f"Current OCR results: {len(windows)} windows · {season} · {event or 'Missing event code'}")
             st.write(url or "Missing YouTube URL")
         else:
-            upload = st.file_uploader("Upload V3 windows.json", type=["json"], key=key + "_file")
+            upload = st.file_uploader("Upload match windows.json", type=["json"], key=key + "_file")
             if upload is None:
                 return
             windows = load_rows(upload, {"match_number", "match_phase", "eligible_for_verification"})
@@ -365,7 +366,7 @@ def render_verification(username, token, context=None, key="verify"):
             windows = [{**row, "youtube_link": row.get("youtube_link") or f"{base}{sep}t={int(row.get('estimated_start_seconds') or row.get('first_seen_seconds') or 0)}s"} for row in windows]
         source_windows = windows
         windows = review_windows(source_windows, season, event, url, key)
-        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v1")).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v2")).encode()).hexdigest()
     except (ValueError, TypeError, KeyError) as exc:
         st.error(f"Invalid verification input: {exc}")
         return
@@ -375,9 +376,11 @@ def render_verification(username, token, context=None, key="verify"):
         try:
             v = video_id(url)
             with st.spinner("Retrieving official FIRST results..."):
-                official = fetch_official_matches(season, event, username, token)
+                has_finals = any(row.get("match_phase") == "finals" for row in windows)
+                has_qual = any(row.get("match_phase") == "qualification" for row in windows)
+                official = [] if has_finals and not has_qual else fetch_official_matches(season, event, username, token)
                 st.session_state[key + "_official"] = ((int(season), event, url), official)
-                report = verify_windows(windows, official, season, event, v)
+                report = verify_with_first(windows, official, season, event, v, username, token)
             st.session_state[report_key] = (identity, report)
         except Exception as exc:
             st.error(f"Verification failed: {exc}")
@@ -392,7 +395,7 @@ def render_verification(username, token, context=None, key="verify"):
         st.caption("After applying a correction, press Verify against FIRST again to refresh the results.")
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json", key=key + "_download")
-        st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
+        st.caption("Verified means official qualification or finals identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
         render_publication(report, season, event, url, key, context.get("job_id") if context else None, context.get("queue_job") if context else None)
 
 

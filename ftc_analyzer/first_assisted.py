@@ -19,7 +19,7 @@ def suggest_corrections(windows, official, season, event, expected_video_id):
     suggestions = []
     for i, row in enumerate(windows):
         try:
-            if row.get("manual_correction") or phase(row.get("match_phase")) == "playoff":
+            if row.get("manual_correction") or phase(row.get("match_phase")) in ("playoff", "finals"):
                 continue
             if row.get("window_classification") == "waiting":
                 continue

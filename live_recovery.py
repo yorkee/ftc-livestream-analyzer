@@ -34,9 +34,13 @@ def recover_publications(run):
             if not record.get("publication_eligible") or latest.get(key(record)) in ("published", "review"):
                 continue
             try:
-                preview = publisher.publish([record], dry_run=True)
+                verified_record = record
+                if record.get("match_phase") == "finals":
+                    from ftc_analyzer.match_verification import verify_live_final
+                    verified_record = verify_live_final(record, os.getenv("FIRST_API_USERNAME"), os.getenv("FIRST_API_TOKEN"))
+                preview = publisher.publish([verified_record], dry_run=True)
                 result = ({"status": "review", "preview": preview} if preview.get("review_count")
-                          else {"status": "published", "result": publisher.publish([record], dry_run=False)})
+                          else {"status": "published", "result": publisher.publish([verified_record], dry_run=False)})
             except Exception as exc:
                 result = {"status": "failed", "error": str(exc)}
             out.write(json.dumps({"record": record, **result}) + "\n")

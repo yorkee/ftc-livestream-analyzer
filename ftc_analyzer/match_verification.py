@@ -5,33 +5,35 @@ from urllib.parse import urlsplit, parse_qs
 import requests
 from ftc_analyzer.first_api import BASE_URL
 
-def fetch_official_matches(season, event_code, username, token):
+def fetch_official_matches(season, event_code, username, token, *, level="qual", allow_empty=False):
     if not re.fullmatch(r"[A-Za-z0-9]+", event_code):
         raise ValueError("Invalid FIRST event code")
+    if level not in ("qual", "playoff"):
+        raise ValueError("Invalid FIRST tournament level")
     matches = []
-    for level in ("qual",):
-        response = requests.get(f"{BASE_URL}/{int(season)}/matches/{event_code}",
-                                params={"tournamentLevel": level},
-                                auth=(username, token), timeout=45,
-                                headers={"Accept": "application/json"})
-        response.raise_for_status()
-        payload = response.json()
-        records = payload.get("matches", payload.get("Matches"))
-        if not isinstance(records, list):
-            raise ValueError(f"Unexpected FIRST {level} match results")
-        for record in records:
-            normalized = phase(record.get("tournamentLevel"))
-            expected = phase(level)
-            if normalized != expected:
-                raise ValueError(f"Unexpected FIRST tournament level {record.get('tournamentLevel')!r} for {level} request")
-            matches.append(record)
-    if not matches:
+    response = requests.get(f"{BASE_URL}/{int(season)}/matches/{event_code}",
+                            params={"tournamentLevel": level},
+                            auth=(username, token), timeout=45,
+                            headers={"Accept": "application/json"})
+    response.raise_for_status()
+    payload = response.json()
+    records = payload.get("matches", payload.get("Matches"))
+    if not isinstance(records, list):
+        raise ValueError(f"Unexpected FIRST {level} match results")
+    for record in records:
+        normalized = phase(record.get("tournamentLevel"))
+        expected = phase(level)
+        if normalized != expected:
+            raise ValueError(f"Unexpected FIRST tournament level {record.get('tournamentLevel')!r} for {level} request")
+        matches.append(record)
+    if not matches and not allow_empty:
         raise ValueError("FIRST returned no official match results")
     return matches
 
 def phase(value):
     return {"qual":"qualification", "qualification":"qualification",
-            "playoff":"playoff", "elimination":"playoff", "elim":"playoff"}.get(str(value).strip().lower())
+            "playoff":"playoff", "elimination":"playoff", "elim":"playoff",
+            "finals":"finals", "final":"finals"}.get(str(value).strip().lower())
 
 def integer(value):
     if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
@@ -54,7 +56,7 @@ def video_id(url):
         raise ValueError("Invalid YouTube video ID")
     return v
 
-def verify_windows(windows, official, season, event_code, expected_video_id):
+def verify_windows(windows, official, season, event_code, expected_video_id, *, finals_context=None, finals_error=None):
     index = defaultdict(list)
     for match in official:
         p = phase(match.get("tournamentLevel"))
@@ -64,6 +66,9 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
     report = []
     for window in windows:
         row = dict(window)
+        # Never retain publication routing from imported/unverified metadata.
+        for field in ("target_event_code", "official_match_number", "first_series"):
+            row.pop(field, None)
         row.update(season_year=int(season), event_code=event_code.upper(),
                    verification_status="excluded", verification_reason="Not eligible",
                    official_teams=None, youtube_video_id=None)
@@ -86,8 +91,27 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
             if len(observed) != 4 or len(set(observed)) != 4 or min(observed) <= 0:
                 raise ValueError("Expected four distinct teams")
             key = phase(window.get("match_phase")), integer(window["match_number"])
-            if key[0] not in ("qualification", "playoff") or key[1] <= 0:
+            if key[0] not in ("qualification", "playoff", "finals") or key[1] <= 0:
                 raise ValueError("Invalid match identity")
+            if key[0] == "finals":
+                from .championship_finals import official_final
+                if (window.get("countdown_progression") is not True
+                        or integer(window["start_estimate_samples"]) < 2):
+                    raise ValueError("Finals require countdown evidence")
+                if finals_context is None:
+                    raise ValueError(finals_error or "FIRST championship finals context unavailable")
+                match, match_number, series = official_final(finals_context.matches, key[1])
+                teams = [integer(t["teamNumber"]) for t in match["teams"]]
+                row["official_teams"] = sorted(teams)
+                if len(teams) != 4 or sorted(teams) != sorted(observed):
+                    raise ValueError("Official championship final team mismatch")
+                row.update(verification_status="verified",
+                           verification_reason="Exact official finals series and team set",
+                           target_event_code=finals_context.event_code,
+                           official_match_number=match_number, first_series=series,
+                           validation_method="first_finals",
+                           youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
+                continue
             if key[0] == "playoff":
                 row.update(verification_status="ocr_validated",
                            verification_reason="Manually confirmed playoff; official match lookup skipped" if manual else "Playoff OCR evidence passed; official match lookup skipped",
@@ -148,3 +172,33 @@ def verify_windows(windows, official, season, event_code, expected_video_id):
                     row.update(verification_status="suspected_invalid",
                                verification_reason="Conflicting OCR teams between identical validated occurrences")
     return report
+
+
+def verify_with_first(windows, official, season, event, video, username, token):
+    """Use the ordinary qualification results and fetch finals only when needed."""
+    context = None
+    error = None
+    if any(phase(w.get("match_phase")) == "finals" and
+           w.get("eligible_for_verification") is True for w in windows):
+        from .championship_finals import fetch_finals_context
+        try:
+            context = fetch_finals_context(season, event, username, token)
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            # Never publish finals on API failure; leave a reviewable report.
+            error = f"FIRST championship finals unavailable ({type(exc).__name__})"
+    return verify_windows(windows, official, season, event, video,
+                          finals_context=context, finals_error=error)
+
+
+def verify_live_final(record, username, token):
+    """Live finals are never OCR-only publications. Results may arrive later."""
+    if not username or not token:
+        raise ValueError("FIRST credentials required for live finals")
+    window = dict(record, youtube_link=record.get("youtube_url"),
+                  eligible_for_verification=True)
+    row = verify_with_first([window], [], record["season_year"],
+                            record["event_code"], record["youtube_video_id"],
+                            username, token)[0]
+    if row["verification_status"] != "verified":
+        raise ValueError(row["verification_reason"])
+    return row

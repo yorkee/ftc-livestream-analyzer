@@ -21,7 +21,7 @@ def alliances(match):
 
 def validate(record, schedules):
     phase = str(record.get("match_phase", "")).lower()
-    level = {"qualification": "qual", "qual": "qual", "playoff": "playoff"}.get(phase)
+    level = {"qualification": "qual", "qual": "qual", "playoff": "playoff", "finals": "finals"}.get(phase)
     if not level:
         return "schedule_not_found", "Unknown match phase"
     if schedules.get(level) is None:
@@ -34,8 +34,16 @@ def validate(record, schedules):
             return "schedule_mismatch", "Expected four distinct teams"
     except (KeyError, TypeError, ValueError):
         return "schedule_mismatch", "Invalid match or team numbers"
-    candidates = [m for m in schedules[level]
-                  if str(m.get("matchNumber")) == str(number)]
+    if level == "finals":
+        from ftc_analyzer.championship_finals import official_final
+        try:
+            match, _, _ = official_final(schedules[level], number)
+            candidates = [match]
+        except (KeyError, TypeError, ValueError) as exc:
+            return "schedule_not_found", str(exc)
+    else:
+        candidates = [m for m in schedules[level]
+                      if str(m.get("matchNumber")) == str(number)]
     if not candidates:
         return "schedule_not_found", "Match number absent from schedule"
     complete = False
@@ -60,7 +68,7 @@ def main():
     p.add_argument("--event", required=True)
     p.add_argument("--input", required=True, type=Path)
     p.add_argument("--output", type=Path)
-    p.add_argument("--schedule-json", type=Path, help="Offline fixture keyed by qual/playoff")
+    p.add_argument("--schedule-json", type=Path, help="Offline fixture keyed by qual/playoff/finals")
     a = p.parse_args()
     output = a.output or a.input.with_name(a.input.stem + ".validated.jsonl")
     if output.resolve() == a.input.resolve():
@@ -82,6 +90,14 @@ def main():
             except Exception as exc:
                 print(f"{level}: schedule unavailable ({type(exc).__name__})")
                 schedules[level] = None
+        if any(str(record.get("match_phase")).lower() == "finals" for record in records):
+            from ftc_analyzer.championship_finals import fetch_finals_context
+            try:
+                context = fetch_finals_context(a.season, a.event, username, token)
+                schedules["finals"] = context.matches
+            except Exception as exc:
+                print(f"finals: official results unavailable ({type(exc).__name__})")
+                schedules["finals"] = None
     counts = Counter()
     with output.open("x", encoding="utf-8") as out:
         for record in records:
