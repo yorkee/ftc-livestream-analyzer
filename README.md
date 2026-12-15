@@ -90,7 +90,10 @@ recording and completed queue job remain attached to the source division.
 - Event hierarchy comes from FIRST's season event directory (`divisionCode`).
   The RPC independently checks the same-season `parent_event_code` in Supabase.
 - Finals must have countdown evidence and an unambiguous completed FIRST
-  playoff result whose explicit finals label, series and four teams match.
+  playoff result whose explicit finals label, official match identity and four
+  teams match. Finals 2 and 3 may be games 2 and 3 of series 1; the displayed
+  number can match either official identity component, but the raw pair must
+  be unique and is preserved unchanged.
   A missing/ambiguous result or API failure stays in review; never infer the
   winners or create a third game merely because a series might need one.
 - Either division stream can contain some or all finals. No requirement to

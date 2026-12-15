@@ -27,7 +27,7 @@ def prepare_report(report):
                     or r["official_match_number"] <= 0
                     or type(r.get("first_series")) is not int
                     or r["first_series"] <= 0
-                    or r.get("match_number") != r["first_series"]
+                    or r.get("match_number") not in (r["official_match_number"], r["first_series"])
                     or sorted(r.get("official_teams") or []) != sorted(r.get("team_numbers_seen") or [])):
                 raise ValueError("Finals require exact official match, series and teams")
         elif any(k in r for k in ("target_event_code", "official_match_number", "first_series")):

@@ -78,6 +78,16 @@ def official_final(matches, number):
     match_number, series = integer(match["matchNumber"]), integer(match["series"])
     if match_number <= 0 or series <= 0:
         raise ValueError("Invalid official finals match/series identity")
-    if series != number:
-        raise ValueError("Official finals series disagrees with label")
+    # Finals 2 and 3 can be games 2 and 3 of a single series. Keep
+    # the raw official identity rather than turning the display label into
+    # a series number. Accept either numbering layout only when the
+    # explicit official description and unique identity also agree.
+    if number not in (match_number, series):
+        raise ValueError(
+            f"Official Finals {number} disagrees with matchNumber={match_number}, series={series}")
+    for other in matches:
+        if other is match or phase(other.get("tournamentLevel")) != "playoff":
+            continue
+        if (integer(other["matchNumber"]), integer(other["series"])) == (match_number, series):
+            raise ValueError("Official championship final identity is not unique")
     return match, match_number, series

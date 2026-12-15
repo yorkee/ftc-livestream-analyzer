@@ -106,7 +106,7 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
                 if len(teams) != 4 or sorted(teams) != sorted(observed):
                     raise ValueError("Official championship final team mismatch")
                 row.update(verification_status="verified",
-                           verification_reason="Exact official finals series and team set",
+                           verification_reason="Exact official finals label, match identity and team set",
                            target_event_code=finals_context.event_code,
                            official_match_number=match_number, first_series=series,
                            validation_method="first_finals",

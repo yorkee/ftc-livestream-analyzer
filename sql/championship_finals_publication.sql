@@ -44,7 +44,8 @@ elsif final_row and (w->>'verification_status' is distinct from 'verified'
  or not exists(select 1 from public.ftc_events e where e.season_year=p_season_year and e.event_code=w->>'target_event_code')
  or coalesce((w->>'official_match_number')::integer,0)<=0
  or coalesce((w->>'first_series')::integer,0)<=0
- or (w->>'first_series')::integer is distinct from (w->>'match_number')::integer
+ or ((w->>'first_series')::integer is distinct from (w->>'match_number')::integer
+     and (w->>'official_match_number')::integer is distinct from (w->>'match_number')::integer)
  or jsonb_typeof(w->'official_teams') is distinct from 'array'
  ) then reason:='invalid_verified_finals_identity';
 elsif w->'needs_review' is distinct from 'false'::jsonb or (not manual and w->'countdown_progression' is distinct from 'true'::jsonb) then reason:='insufficient_gameplay_evidence';

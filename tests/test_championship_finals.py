@@ -26,7 +26,7 @@ def official(n, teams=TEAMS):
     # Fixture mirrors FIRST public Finals 1/1, 1/2, 1/3 URLs; actual
     # authenticated response still needs a DEV smoke test.
     return dict(tournamentLevel="playoff", description=f"Finals {n}",
-                matchNumber=1, series=n, teams=[{"teamNumber": t} for t in teams])
+                matchNumber=n, series=1, teams=[{"teamNumber": t} for t in teams])
 
 
 def windows(source=WOODIE, video=VIDEO):
@@ -84,8 +84,19 @@ class FinalsTests(unittest.TestCase):
                                     finals_context=FinalsContext(PARENT, tuple(official(n) for n in range(1, 4))))
             self.assertTrue(all(w["verification_status"] == "verified" for w in result))
             self.assertEqual([(w["target_event_code"], w["official_match_number"], w["first_series"])
-                              for w in result], [(PARENT, 1, n) for n in range(1, 4)])
+                              for w in result], [(PARENT, n, 1) for n in range(1, 4)])
             self.assertEqual(prepare_report(result)["p_event_code"], source)
+
+    def test_alternate_official_numbering_preserves_raw_identity(self):
+        records = tuple(dict(official(n), matchNumber=1, series=n) for n in range(1, 4))
+        result = verify_windows(windows(), [], 2026, WOODIE, VIDEO,
+                                finals_context=FinalsContext(PARENT, records))
+        self.assertTrue(all(w["verification_status"] == "verified" for w in result))
+        self.assertEqual([(w["official_match_number"], w["first_series"]) for w in result],
+                         [(1, n) for n in range(1, 4)])
+        self.assertEqual(len(prepare_report(result)["p_windows"]), 3)
+        with self.assertRaises(ValueError):
+            prepare_report([dict(result[1], official_match_number=3, first_series=3)])
 
     def test_two_games_only_and_split_streams(self):
         context = FinalsContext(PARENT, (official(1), official(2)))
@@ -100,7 +111,8 @@ class FinalsTests(unittest.TestCase):
 
     def test_fail_closed(self):
         for records in ((), (official(1, [1, 2, 3, 4]),), (official(1), official(1)),
-                        (dict(official(1), series=2),), (dict(official(1), description="Playoff Match 1"),)):
+                        (dict(official(1), matchNumber=2, series=2),),
+                        (official(1), dict(official(2), matchNumber=1)), (dict(official(1), description="Playoff Match 1"),)):
             result = verify_windows(windows()[:1], [], 2026, WOODIE, VIDEO,
                                     finals_context=FinalsContext(PARENT, records))
             self.assertEqual(result[0]["verification_status"], "review")
