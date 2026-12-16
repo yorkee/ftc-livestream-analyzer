@@ -156,6 +156,8 @@ def review_windows(windows, season, event, url, key, report=None):
         official = st.session_state.get(key + "_official")
         if official and official[0] == (int(season), event, url):
             suggestions = suggest_corrections(rows, official[1], season, event, video_id(url))
+            if report is not None:
+                suggestions = [item for item in suggestions if report[item["row"]].get("verification_status") not in ("verified", "ocr_validated")]
             if suggestions:
                 st.write("FIRST-assisted identity corrections")
                 st.dataframe(pd.DataFrame([{**item, "row": item["row"] + 1} for item in suggestions]), use_container_width=True)
@@ -238,6 +240,7 @@ def review_windows(windows, season, event, url, key, report=None):
                         edited.update(first_seen_seconds=int(start), first_seen=edited["estimated_start"])
                 elif selected == -1:
                     raise ValueError("New recordings must be confirmed played")
+                edited.pop("truncation_correction", None)
                 edited.update(window_classification=classification, eligible_for_verification=classification=="played",
                               needs_review=classification=="needs_review",
                               manual_correction={"original":original,"reason":reason.strip(),"confirmed_played":classification=="played" and confirmed})
@@ -354,7 +357,7 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
 
 def render_verification(username, token, context=None, key="verify"):
     from ftc_analyzer.match_verification import fetch_official_matches, verify_with_first, video_id
-    st.caption("Read-only validation: official FIRST qualification and finals verification; OCR-only ordinary playoff validation. No OCR or database writes.")
+    st.caption("Read-only validation: official FIRST qualification, playoff and finals verification, including conservative roster-assisted truncation fixes. No OCR or database writes.")
     try:
         if context is not None:
             windows = context["windows"]
@@ -384,7 +387,7 @@ def render_verification(username, token, context=None, key="verify"):
             windows = [{**row, "youtube_link": row.get("youtube_link") or f"{base}{sep}t={int(row.get('estimated_start_seconds') or row.get('first_seen_seconds') or 0)}s"} for row in windows]
         source_windows = windows
         windows = review_windows(source_windows, season, event, url, key)
-        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v2")).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v3")).encode()).hexdigest()
     except (ValueError, TypeError, KeyError) as exc:
         st.error(f"Invalid verification input: {exc}")
         return
@@ -394,9 +397,8 @@ def render_verification(username, token, context=None, key="verify"):
         try:
             v = video_id(url)
             with st.spinner("Retrieving official FIRST results..."):
-                has_finals = any(row.get("match_phase") == "finals" for row in windows)
                 has_qual = any(row.get("match_phase") == "qualification" for row in windows)
-                official = [] if has_finals and not has_qual else fetch_official_matches(season, event, username, token)
+                official = [] if not has_qual else fetch_official_matches(season, event, username, token)
                 st.session_state[key + "_official"] = ((int(season), event, url), official)
                 report = verify_with_first(windows, official, season, event, v, username, token)
             st.session_state[report_key] = (identity, report)
@@ -409,11 +411,19 @@ def render_verification(username, token, context=None, key="verify"):
         for col, status in zip(st.columns(4), ("verified", "ocr_validated", "review", "excluded")):
             col.metric(status.replace("_", " ").title(), counts[status])
         st.dataframe(pd.DataFrame([{"row": i+1, "match": r.get("match_number"), "phase": r.get("match_phase"), "status": r.get("verification_status"), "reason": r.get("verification_reason"), "official teams": r.get("official_teams")} for i,r in enumerate(report) if r.get("verification_status") not in ("verified", "ocr_validated")]), use_container_width=True)
+        corrected = [{"row": i+1, "phase": r.get("match_phase"), "match": r.get("match_number"),
+                      "status": r.get("verification_status"),
+                      "original OCR": audit["original_ocr_teams"], "corrected teams": r["team_numbers_seen"],
+                      "corrections": ", ".join(f"{v['ocr']} → {v['official']} ({v['votes']}/{audit['frames_seen']} frames)" for v in audit["replacements"])}
+                     for i, r in enumerate(report) if (audit := r.get("truncation_correction"))]
+        if corrected:
+            st.subheader(f"Roster-assisted truncation corrections ({len(corrected)})")
+            st.dataframe(pd.DataFrame(corrected), use_container_width=True)
         review_windows(source_windows, season, event, url, key, report=report)
         st.caption("After applying a correction, press Verify against FIRST again to refresh the results.")
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json", key=key + "_download")
-        st.caption("Verified means official qualification or finals identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
+        st.caption("Verified means official qualification or finals identity and team set agree. Archived OCR-validated playoffs also require an official match and team set. Roster-assisted fixes retain original OCR evidence in the report. Neither independently verifies video provenance or timestamp accuracy.")
         render_publication(report, season, event, url, key, context.get("job_id") if context else None, context.get("queue_job") if context else None)
 
 

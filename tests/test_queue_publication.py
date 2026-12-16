@@ -13,7 +13,7 @@ class QueuePublicationTests(unittest.TestCase):
         job = dict(id=1, season_year=2026, event_code="TEST", youtube_video_id="abcdefghijk")
         with tempfile.TemporaryDirectory() as folder, patch(
             "ftc_analyzer.queue_publication.fetch_official_matches", return_value=[]
-        ), patch("ftc_analyzer.queue_publication.verify_windows", return_value=rows):
+        ), patch("ftc_analyzer.queue_publication.verify_with_first", return_value=rows):
             try:
                 result = auto_publish(job, [], Path(folder), Mock(), "user", "token", publisher)
             except ValueError:

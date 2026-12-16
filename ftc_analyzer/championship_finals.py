@@ -16,6 +16,7 @@ class FinalsContext:
     event_code: str
     # FIRST's official matchNumber + series, not the displayed Finals N.
     matches: tuple
+    roster_event_codes: tuple = ()
 
 
 def event_code(value):
@@ -57,7 +58,9 @@ def fetch_finals_context(season, source, username, token):
     target = resolve_finals_event(events, source)
     matches = fetch_official_matches(season, target, username, token,
                                      level="playoff", allow_empty=True)
-    return FinalsContext(target, tuple(matches))
+    divisions = {event_code(entry["code"]) for entry in events
+                 if str(entry.get("divisionCode") or "").upper() == target}
+    return FinalsContext(target, tuple(matches), tuple(sorted(divisions | {target})))
 
 
 def official_final(matches, number):

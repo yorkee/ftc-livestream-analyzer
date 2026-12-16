@@ -56,7 +56,53 @@ def video_id(url):
         raise ValueError("Invalid YouTube video ID")
     return v
 
-def verify_windows(windows, official, season, event_code, expected_video_id, *, finals_context=None, finals_error=None):
+def official_playoff(matches, number):
+    """Resolve ordinary bracket labels without treating Finals N as playoff N."""
+    from .match_labels import finals_number
+    candidates = []
+    for match in matches:
+        if phase(match.get("tournamentLevel")) != "playoff":
+            continue
+        description = str(match.get("description") or "")
+        if finals_number(description) is not None:
+            continue
+        # FIRST bracket labels include e.g. "Upper Bracket Round 1 Match M 1".
+        label = re.search(r"\b(?:match\s+(?:M\s*)?|playoffs?\s+|M\s*)(\d+)\s*$", description, re.I)
+        if not label or int(label[1]) != number:
+            continue
+        # FIRST may use matchNumber=1 and series=N, or matchNumber=N.
+        if number not in (integer(match["matchNumber"]), integer(match["series"])):
+            continue
+        candidates.append(match)
+    if len(candidates) != 1:
+        raise ValueError("Official playoff match missing or ambiguous")
+    chosen = candidates[0]
+    identity = integer(chosen["matchNumber"]), integer(chosen["series"])
+    if min(identity) <= 0 or sum(
+        (integer(m["matchNumber"]), integer(m["series"])) == identity
+        for m in matches if phase(m.get("tournamentLevel")) == "playoff"
+    ) != 1:
+        raise ValueError("Official playoff match identity is not unique")
+    return chosen
+
+
+def check_teams(row, window, observed, match, event, roster_lookup, mismatch_reason):
+    from .truncation import correct_truncations
+    teams = [integer(t["teamNumber"]) for t in match["teams"]]
+    row["official_teams"] = sorted(teams)
+    if len(teams) == len(set(teams)) == 4 and sorted(teams) == sorted(observed):
+        return False
+    try:
+        audit = correct_truncations(window, observed, match["teams"], event, roster_lookup)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ValueError(f"{mismatch_reason}: {exc}") from exc
+    row["truncation_correction"] = audit
+    row["team_numbers_seen"] = sorted(teams)
+    return True
+
+
+def verify_windows(windows, official, season, event_code, expected_video_id, *, finals_context=None, finals_error=None,
+                   playoff_official=None, playoff_error=None, roster_lookup=None):
     index = defaultdict(list)
     for match in official:
         p = phase(match.get("tournamentLevel"))
@@ -65,9 +111,15 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
         index[p, integer(match["matchNumber"])].append(match)
     report = []
     for window in windows:
+        window = dict(window)
+        # Re-verifying an exported report must re-evaluate the original evidence,
+        # not mistake an assisted team set for exact OCR.
+        previous = window.pop("truncation_correction", None)
+        if previous is not None:
+            window["team_numbers_seen"] = previous.get("original_ocr_teams") if isinstance(previous, dict) else None
         row = dict(window)
         # Never retain publication routing from imported/unverified metadata.
-        for field in ("target_event_code", "official_match_number", "first_series"):
+        for field in ("target_event_code", "official_match_number", "first_series", "validation_method", "duplicate_of_row"):
             row.pop(field, None)
         row.update(season_year=int(season), event_code=event_code.upper(),
                    verification_status="excluded", verification_reason="Not eligible",
@@ -84,7 +136,7 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
             if window.get("season_year", int(season)) != int(season) or str(window.get("event_code", event_code)).upper() != event_code.upper():
                 raise ValueError("Embedded event metadata mismatch")
             v = video_id(window.get("youtube_link"))
-            if v != expected_video_id or window.get("youtube_video_id", v) != v:
+            if v != expected_video_id or window.get("youtube_video_id") not in (None, v):
                 raise ValueError("Video identity mismatch")
             start = integer(window["estimated_start_seconds"])
             observed = [integer(t) for t in window["team_numbers_seen"]]
@@ -101,22 +153,38 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
                 if finals_context is None:
                     raise ValueError(finals_error or "FIRST championship finals context unavailable")
                 match, match_number, series = official_final(finals_context.matches, key[1])
-                teams = [integer(t["teamNumber"]) for t in match["teams"]]
-                row["official_teams"] = sorted(teams)
-                if len(teams) != 4 or sorted(teams) != sorted(observed):
-                    raise ValueError("Official championship final team mismatch")
+                def final_roster(code):
+                    # Parent APIs can list only the finalists. Also rule out
+                    # real teams registered in any participating division.
+                    codes = finals_context.roster_event_codes or (code,)
+                    if not roster_lookup:
+                        return None
+                    parts = [roster_lookup(c) for c in codes]
+                    return set().union(*parts) if all(parts) else None
+                repaired = check_teams(row, window, observed, match, finals_context.event_code,
+                                       final_roster, "Official championship final team mismatch")
                 row.update(verification_status="verified",
-                           verification_reason="Exact official finals label, match identity and team set",
+                           verification_reason="Official finals identity and roster-assisted truncation" if repaired else "Exact official finals label, match identity and team set",
                            target_event_code=finals_context.event_code,
                            official_match_number=match_number, first_series=series,
                            validation_method="first_finals",
                            youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
                 continue
             if key[0] == "playoff":
-                row.update(verification_status="ocr_validated",
-                           verification_reason="Manually confirmed playoff; official match lookup skipped" if manual else "Playoff OCR evidence passed; official match lookup skipped",
-                           validation_method="manual" if manual else "ocr",
-                           youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
+                if playoff_official is not None:
+                    match = official_playoff(playoff_official, key[1])
+                    repaired = check_teams(row, window, observed, match, event_code.upper(),
+                                           roster_lookup, "Official playoff team mismatch")
+                    reason = "Official playoff identity and roster-assisted truncation" if repaired else "Exact official playoff match and team set"
+                    method = "first_playoff"
+                else:
+                    if playoff_error:
+                        raise ValueError(playoff_error)
+                    reason = "Manually confirmed playoff; official match lookup skipped" if manual else "Playoff OCR evidence passed; official match lookup skipped"
+                    method = "manual" if manual else "ocr"
+                row.update(verification_status="ocr_validated", verification_reason=reason,
+                           validation_method=method, youtube_video_id=v,
+                           youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
                 continue
             matches = index.get(key, [])
             row["official_available_match_numbers"] = sorted(n for p, n in index if p == key[0])
@@ -126,11 +194,10 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
             if len(matches) != 1:
                 raise ValueError("Official match ambiguous")
             match = matches[0]
-            teams = [integer(t["teamNumber"]) for t in match["teams"]]
-            row["official_teams"] = sorted(teams)
-            if len(teams) != 4 or sorted(teams) != sorted(observed):
-                raise ValueError("Official team mismatch")
-            row.update(verification_status="verified", verification_reason="Exact official match and team set",
+            repaired = check_teams(row, window, observed, match, event_code.upper(),
+                                   roster_lookup, "Official team mismatch")
+            row.update(verification_status="verified",
+                       verification_reason="Official match identity and roster-assisted truncation" if repaired else "Exact official match and team set",
                        youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
         except (ValueError, TypeError, KeyError) as exc:
             row["verification_reason"] = str(exc)
@@ -175,7 +242,26 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
 
 
 def verify_with_first(windows, official, season, event, video, username, token):
-    """Use the ordinary qualification results and fetch finals only when needed."""
+    """Cross-check archived identities; fetch complete rosters only for repairs."""
+    from .truncation import fetch_event_roster
+    rosters = {}
+    def roster_lookup(code):
+        if code not in rosters:
+            try:
+                rosters[code] = fetch_event_roster(season, code, username, token)
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                rosters[code] = None
+        return rosters[code]
+    playoff_official = None
+    playoff_error = None
+    if any(phase(w.get("match_phase")) == "playoff" and
+           w.get("eligible_for_verification") is True for w in windows):
+        try:
+            playoff_official = fetch_official_matches(season, event, username, token,
+                                                      level="playoff", allow_empty=True)
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            playoff_error = f"FIRST playoff results unavailable ({type(exc).__name__}); retry verification"
+
     context = None
     error = None
     if any(phase(w.get("match_phase")) == "finals" and
@@ -187,7 +273,8 @@ def verify_with_first(windows, official, season, event, video, username, token):
             # Never publish finals on API failure; leave a reviewable report.
             error = f"FIRST championship finals unavailable ({type(exc).__name__})"
     return verify_windows(windows, official, season, event, video,
-                          finals_context=context, finals_error=error)
+                          finals_context=context, finals_error=error, playoff_official=playoff_official,
+                          playoff_error=playoff_error, roster_lookup=roster_lookup)
 
 
 def verify_live_final(record, username, token):

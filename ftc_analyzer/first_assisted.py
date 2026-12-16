@@ -44,7 +44,7 @@ def suggest_corrections(windows, official, season, event, expected_video_id):
                 continue
             if n == number and set(teams) == observed and row.get("eligible_for_verification") is True:
                 continue
-            high = evidence and phase(row.get("match_phase")) == "qualification" and row.get("window_classification") == "played" and row.get("needs_review") is False
+            high = set(teams) == observed and evidence and phase(row.get("match_phase")) == "qualification" and row.get("window_classification") == "played" and row.get("needs_review") is False
             suggestions.append(dict(row=i, match_number=n, teams=list(teams),
                 confidence="high" if high else "review",
                 reason="Exact official team set" if set(teams)==observed else "Match number and at least three official teams agree"))
@@ -75,6 +75,7 @@ def apply_correction(row, suggestion):
         "reason": suggestion["reason"],
         "confidence": suggestion["confidence"],
     }
+    edited.pop("truncation_correction", None)
     edited.update(match_number=suggestion["match_number"], match_phase="qualification",
                   team_numbers_seen=list(suggestion["teams"]))
     return edited

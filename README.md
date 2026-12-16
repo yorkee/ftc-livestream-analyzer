@@ -140,3 +140,37 @@ recording and completed queue job remain attached to the source division.
    Match Windows Viewer > Rebuild from OCR with the saved `results.json`.
    Verify against FIRST, resolve any outstanding review (e.g. Qualification 60
    has an independent team OCR mismatch), then preview and publish.
+
+### Roster-assisted OCR truncation verification
+
+Verify existing saved match windows again; no download or OCR rerun is needed.
+Version 5 window rebuilds additionally retain red/blue alliance votes. Both
+manual UI verification and automatic archived queue publication use the same
+rules for qualification, division playoff and explicit championship finals:
+
+- Only a single missing leading or trailing digit (at least three observed
+  digits) is eligible; at least two teams must already match exactly.
+- Each of the four observed teams must have at least three votes and appear in
+  at least two-thirds of the window's frames. A conflicting event participant
+  with at least two votes in one-quarter of frames blocks correction.
+- The full paginated FIRST event roster must be available, the short number
+  must not be a participating team, and the completion must be unique across
+  that roster, match the expected team, and be one-to-one. Parent finals also
+  check all child division rosters. When both official stations and window
+  alliance votes exist, the alliance must agree too.
+- All four corrected teams must agree with the unique official match. No
+  timestamps, gameplay flags, original votes, or match labels are changed.
+  Missing results/rosters and ambiguous or unrelated errors stay in review.
+  Archived playoffs now require an official result; ordinary live detection
+  and publication are unchanged.
+- The JSON report records `truncation_correction`, original OCR teams, each
+  substitution and vote count; re-verification recomputes from that evidence.
+  The UI displays this audit separately. Three-of-four arbitrary team
+  substitutions are manual-review suggestions, not bulk high-confidence edits.
+
+Regression: `tests/fixtures/nw_marie_truncation.json` uses the saved job #133
+v4 window evidence and FIRST's public event roster and playoff labels (API
+numbering simulated, not authenticated). Ten qualifications and three
+playoffs recover safely, with 32 accepted windows, eight review windows and
+eight excluded windows. Both parent finals remain verified. No SQL migration
+is required for this analyzer change.

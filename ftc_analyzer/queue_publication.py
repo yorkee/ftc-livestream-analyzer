@@ -2,7 +2,7 @@
 from collections import Counter
 import json
 import os
-from .match_verification import fetch_official_matches, verify_windows, verify_with_first
+from .match_verification import fetch_official_matches, verify_with_first
 from .publication import Publisher, ACCEPTED, select_publication_subset, validate_publication_counts
 
 
@@ -39,13 +39,9 @@ def auto_publish(job, windows, folder, notify, username="", token="", publisher=
         raise ValueError("FIRST credentials missing")
     season, event = int(job["season_year"]), job["event_code"].upper()
     notify(96, "Validating against FIRST")
-    has_finals = any(w.get("match_phase") == "finals" for w in windows)
     has_qual = any(w.get("match_phase") == "qualification" for w in windows)
-    official = [] if has_finals and not has_qual else fetch_official_matches(season, event, username, token)
-    if has_finals:
-        report = verify_with_first(windows, official, season, event, job["youtube_video_id"], username, token)
-    else:
-        report = verify_windows(windows, official, season, event, job["youtube_video_id"])
+    official = [] if not has_qual else fetch_official_matches(season, event, username, token)
+    report = verify_with_first(windows, official, season, event, job["youtube_video_id"], username, token)
     save("verification_report.json", report)
     # As with manual publication, verification-review rows never reach the RPC.
     # Keep the complete report so unresolved windows can be reviewed and retried.

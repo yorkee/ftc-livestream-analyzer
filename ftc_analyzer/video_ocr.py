@@ -311,7 +311,7 @@ def run_ocr(frame_rows: list[dict], known_team_numbers: Iterable[int] | None = N
         return stabilize_team_numbers(results, schedule if enable_schedule else None, enable_voting=enable_voting)
     return results
 
-MATCH_WINDOW_VERSION = "4"
+MATCH_WINDOW_VERSION = "5"
 
 def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) -> list[dict]:
     """Consolidate nearby observations using match identity and teleop anchors."""
@@ -443,6 +443,11 @@ def build_observed_match_windows(ocr_rows: list[dict], interval_seconds: int) ->
             "frames_seen": len(observations), "recovered_unlabeled_frames": len(recovered),
             "team_numbers_seen": consensus,
             "team_number_votes": dict(votes),
+            "team_alliance_votes": {
+                side: dict(Counter(t for row in observations
+                                   for t in set(row.get(side + "_team_numbers") or [])))
+                for side in ("red", "blue")
+            },
             "estimated_start_seconds": start,
             "estimated_start": format_timestamp(start) if start is not None else None,
             "start_offset_seconds": start,
