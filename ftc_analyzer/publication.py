@@ -40,6 +40,66 @@ def prepare_report(report):
     return {"p_season_year": season, "p_event_code": event, "p_youtube_video_id": video, "p_windows": rows}
 
 
+def validate_publication_counts(result, expected, *, allow_review=False):
+    """Check the RPC response accounts for every submitted occurrence."""
+    if not isinstance(result, dict):
+        raise ValueError("Invalid publication response")
+    counts = {action: result.get(f"{action}_count", 0 if action == "update" else None)
+              for action in ("insert", "skip", "update", "review")}
+    if any(type(n) is not int or n < 0 for n in counts.values()) or sum(counts.values()) != expected:
+        raise ValueError("Publication returned invalid or incomplete counts")
+    if not allow_review and counts["review"]:
+        raise ValueError("Publication subset still requires database review; run a new preview")
+    return counts
+
+
+def _review_identity(row):
+    """Use the same event/phase/official identity for all occurrences of a match."""
+    if row.get("match_phase") == "finals":
+        return (row.get("target_event_code"), "playoff",
+                str(row.get("official_match_number")), str(row.get("first_series")))
+    return (row.get("event_code"), row.get("match_phase"),
+            str(row.get("match_number")), "0")
+
+
+def select_publication_subset(eligible, preview):
+    """Exclude failed identities, then require a new dry run before writing.
+
+    RPC indexes are 1-based positions in eligible (not positions in the full
+    verification report). Reject inconsistent response indexes or action counts;
+    never allow a rejected roster to publish through a different occurrence of
+    the same match. The database itself still checks the entire submitted subset.
+    """
+    counts = validate_publication_counts(preview, len(eligible), allow_review=True)
+    if not counts["review"]:
+        return list(eligible), []
+    results = preview.get("results")
+    if not isinstance(results, list) or len(results) != len(eligible):
+        raise ValueError("Database review response is missing indexed rows")
+    from collections import Counter
+    indexed = {}
+    for row in results:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid publication review row")
+        index, action = row.get("index"), row.get("action")
+        if type(index) is not int or not 1 <= index <= len(eligible) or index in indexed or action not in counts:
+            raise ValueError("Invalid or ambiguous database review indexes")
+        indexed[index] = row
+    if Counter(r["action"] for r in indexed.values()) != Counter({a: n for a, n in counts.items() if n}):
+        raise ValueError("Database review actions disagree with counts")
+    blocked = {_review_identity(eligible[i-1]) for i, r in indexed.items() if r["action"] == "review"}
+    selected, deferred = [], []
+    for i, window in enumerate(eligible, 1):
+        if _review_identity(window) in blocked:
+            detail = dict(indexed[i])
+            detail["deferred_reason"] = (detail.get("reason") if detail["action"] == "review"
+                                         else "another_occurrence_of_match_requires_review")
+            deferred.append(detail)
+        else:
+            selected.append(window)
+    return selected, deferred
+
+
 def publication_error(response):
     """Explain recording registration failures without changing database state."""
     try:

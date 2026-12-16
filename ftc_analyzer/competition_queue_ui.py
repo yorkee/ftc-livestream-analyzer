@@ -84,7 +84,10 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     if job.get("last_error"):
         st.error(job["last_error"])
     if job.get("display_status") == "partially_published":
-        st.warning(f"{(job.get('result_summary') or {}).get('verification_review_count', 0)} windows still need verification review. Published matches are not blocked.")
+        summary = job.get("result_summary") or {}
+        st.warning(f"{summary.get('verification_review_count', 0)} windows need verification review; "
+                   f"{summary.get('database_deferred_count', 0)} recordings were deferred by database checks. "
+                   "Published matches are not blocked.")
     if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published") or job.get("display_status") == "partially_published"):
         st.json(job["result_summary"])
     def show_results():
@@ -98,6 +101,11 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         saved_report = folder / "verification_report.json"
         if saved_report.is_file():
             st.download_button("Download previous verification report", saved_report.read_bytes(), file_name="verification_report.json", key=f"report_{selected}")
+        for name in ("publication_preview.json", "publication_deferred.json", "publication_selected_preview.json"):
+            artifact = folder / name
+            if artifact.is_file():
+                st.download_button(f"Download {name}", artifact.read_bytes(), file_name=name,
+                                   key=f"{name}_{selected}_{folder.parent.name}")
         if raw.is_file():
             st.download_button("Download saved OCR results", raw.read_bytes(), file_name="results.json", mime="application/json", key=f"raw_{selected}")
         path = folder / "windows.json"

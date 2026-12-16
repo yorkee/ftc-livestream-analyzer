@@ -3,21 +3,23 @@ from collections import Counter
 import json
 import os
 from .match_verification import fetch_official_matches, verify_windows, verify_with_first
-from .publication import Publisher, ACCEPTED
+from .publication import Publisher, ACCEPTED, select_publication_subset, validate_publication_counts
 
 
 REVIEW_STATUSES = {"review", "suspected_invalid"}
 
 
-def publication_summary(report, result):
+def publication_summary(report, result, deferred=()):
     """A partial publication is successful for validated rows, not for the whole report."""
     counts = Counter(r["verification_status"] for r in report)
     unresolved = sum(counts[s] for s in REVIEW_STATUSES)
     return {
         "published": True,
-        "publication_status": "partially_published" if unresolved else "published",
+        "publication_status": "partially_published" if unresolved or deferred else "published",
         "verification_counts": dict(counts),
         "verification_review_count": unresolved,
+        "database_review_count": sum(r["action"] == "review" for r in deferred),
+        "database_deferred_count": len(deferred),
         "insert_count": result.get("insert_count", 0),
         "skip_count": result.get("skip_count", 0),
         "update_count": result.get("update_count", 0),
@@ -56,21 +58,22 @@ def auto_publish(job, windows, folder, notify, username="", token="", publisher=
     preview = publisher.publish(eligible, dry_run=True, processing_job_id=job["id"])
     save("publication_preview.json", preview)
 
-    def check(result):
-        values = [result.get("insert_count"), result.get("skip_count"), result.get("review_count"), result.get("update_count", 0)]
-        if any(type(v) is not int or v < 0 for v in values):
-            raise ValueError("Invalid publication counts")
-        if values[2] or sum(values) != len(eligible):
-            raise ValueError("Publication requires review or has incomplete counts")
-        return values
-
-    inserts, skips, _, updates = check(preview)
-    if inserts or updates:
+    selected, deferred = select_publication_subset(eligible, preview)
+    save("publication_deferred.json", deferred)
+    if not selected:
+        save("publication_selected_preview.json", None)
+        raise ValueError("No independent recordings passed database review; see publication_preview.json")
+    if deferred:
+        notify(98, f"Rechecking {len(selected)} independent recordings; {len(deferred)} deferred")
+        preview = publisher.publish(selected, dry_run=True, processing_job_id=job["id"])
+    save("publication_selected_preview.json", preview)
+    counts = validate_publication_counts(preview, len(selected))
+    if counts["insert"] or counts["update"]:
         notify(99, "Publishing verified matches")
-        result = publisher.publish(eligible, dry_run=False, processing_job_id=job["id"])
+        result = publisher.publish(selected, dry_run=False, processing_job_id=job["id"])
         save("publication_result.json", result)
-        inserts, skips, _, updates = check(result)
+        validate_publication_counts(result, len(selected))
     else:
         result = {**preview, "status": "already_published"}
         save("publication_result.json", result)
-    return publication_summary(report, result)
+    return publication_summary(report, result, deferred)

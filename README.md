@@ -99,8 +99,12 @@ recording and completed queue job remain attached to the source division.
 - Queue publication sends only verified or OCR-validated windows to the RPC.
   Remaining verification review/suspected-invalid rows are retained in the
   report and the job is marked partially published; retrying the completed job
-  can publish corrected windows without redoing OCR. Database dry-run reviews
-  still block the entire proposed write to preserve transactional consistency.
+  can publish corrected windows without redoing OCR. If the database preview
+  rejects rows, all occurrences of those identities are deferred and the
+  independent subset receives a fresh dry run before any write. A review or
+  inconsistent count in the second dry run blocks the write; no SQL safety
+  checks are bypassed. Full preview, deferred rows and subset preview are
+  retained as separate queue artifacts.
 - Either division stream can contain some or all finals. No requirement to
   find every final in a single recording. The database reuses official match
   identities and allows other recordings, with existing occurrence deduplication.

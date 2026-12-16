@@ -263,6 +263,7 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
     import os
     import requests
     from ftc_analyzer.match_verification import video_id
+    from ftc_analyzer.publication import select_publication_subset, validate_publication_counts
     st.subheader("Publish to Supabase")
     eligible = [r for r in report if r.get("verification_status") in ("verified", "ocr_validated")]
     st.caption(f"{len(eligible)} eligible recordings; {len(report)-len(eligible)} excluded or requiring verification review.")
@@ -274,17 +275,16 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
     if not eligible:
         return
     if queue_job and any(r.get("verification_status") not in ("verified", "ocr_validated", "excluded", "duplicate") for r in report):
-        st.warning("Resolve remaining verification issues before publishing the queue job.")
-        return
+        st.warning("Unresolved verification rows remain in review; independent validated matches can be published.")
     payload = dict(p_season_year=int(season), p_event_code=event, p_youtube_video_id=video_id(url),
                    p_windows=eligible, p_processing_job_id=job_id)
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-    preview_key = key + "_publication_preview"
+    preview_key = key + "_publication_subset_preview_v1"
     result_key = key + "_publication_result"
-    def call(dry_run):
+    def call(dry_run, rows):
         response = requests.post(endpoint + "/rest/v1/rpc/publish_ftc_match_windows",
             headers={"apikey":secret,"Authorization":"Bearer "+secret},
-            json={**payload,"p_dry_run":dry_run}, timeout=90)
+            json={**payload,"p_windows":rows,"p_dry_run":dry_run}, timeout=90)
         if not response.ok:
             raise ValueError(f"Publication API HTTP {response.status_code}: {response.text[:1500]}")
         result = response.json()
@@ -295,33 +295,50 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
         st.session_state.pop(preview_key,None)
         st.session_state.pop(result_key,None)
         try:
-            st.session_state[preview_key] = (fingerprint, call(True))
+            full_preview = call(True, eligible)
+            selected, deferred = select_publication_subset(eligible, full_preview)
+            preview = call(True, selected) if deferred and selected else full_preview
+            st.session_state[preview_key] = (fingerprint, full_preview, selected, deferred, preview)
         except (requests.RequestException, ValueError) as exc:
             st.error(f"Preview failed: {exc}")
     saved = st.session_state.get(preview_key)
     if not saved or saved[0] != fingerprint:
         return
-    preview = saved[1]
-    for col, label, field in zip(st.columns(3), ("To insert","Existing / duplicate","Review"), ("insert_count","skip_count","review_count")):
+    _, full_preview, selected, deferred, preview = saved
+    st.dataframe(pd.DataFrame(full_preview["results"]), use_container_width=True)
+    st.download_button("Download full publication preview", json.dumps(full_preview, indent=2),
+                       file_name="publication_preview.json", mime="application/json", key=key+"_full_preview_download")
+    if deferred:
+        st.warning(f"{len(deferred)} recordings are deferred by database checks. "
+                   f"{len(selected)} independent recordings have been selected for a fresh dry run.")
+        st.dataframe(pd.DataFrame(deferred), use_container_width=True)
+        st.download_button("Download deferred recordings", json.dumps(deferred, indent=2),
+                           file_name="publication_deferred.json", mime="application/json", key=key+"_deferred_download")
+    if not selected:
+        st.info("No independent recordings passed database review.")
+        return
+    if deferred:
+        st.subheader("Publication subset — rechecked")
+        st.dataframe(pd.DataFrame(preview["results"]), use_container_width=True)
+    for col, label, field in zip(st.columns(4), ("To insert","To update","Existing / duplicate","Review"), ("insert_count","update_count","skip_count","review_count")):
         col.metric(label, preview.get(field,0))
-    st.dataframe(pd.DataFrame(preview["results"]), use_container_width=True)
-    if preview.get("review_count"):
-        st.warning("The database applies additional identity and gameplay checks. Resolve rejected recordings before publishing this batch.")
-    confirmed = st.checkbox("I reviewed this preview and authorize database writes", key=key+"_confirm_"+fingerprint)
-    def complete_counts(result):
-        counts = [result.get(k) for k in ("insert_count", "skip_count", "review_count")] + [result.get("update_count", 0)]
-        return all(type(n) is int and n >= 0 for n in counts) and counts[2] == 0 and sum(counts) == len(eligible)
-    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or not complete_counts(preview) or (not queue_job and not (preview.get("insert_count") or preview.get("update_count")))):
+    try:
+        counts = validate_publication_counts(preview, len(selected))
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    confirmed = st.checkbox(f"Authorize publication of these {len(selected)} rechecked recordings; deferred rows stay unpublished",
+                           key=key+"_confirm_subset_"+fingerprint)
+    if st.button("Publish to Supabase", key=key+"_publish_subset_"+fingerprint, disabled=not confirmed or (not queue_job and not (counts["insert"] or counts["update"]))):
         try:
-            actual = call(False) if preview.get("insert_count") or preview.get("update_count") else preview
-            if not complete_counts(actual):
-                raise ValueError("Publication counts incomplete")
+            actual = call(False, selected) if counts["insert"] or counts["update"] else preview
+            validate_publication_counts(actual, len(selected))
             if queue_job:
                 from .competition_queue import CompetitionQueue
+                from .queue_publication import publication_summary
                 summary = dict(queue_job.get("result_summary") or {})
                 summary.pop("publication_error", None)
-                from .queue_publication import publication_summary
-                summary.update(publication_summary(report, actual))
+                summary.update(publication_summary(report, actual, deferred))
                 CompetitionQueue().record_publication(queue_job, summary)
                 st.session_state.pop("queue_page_cache", None)
             st.session_state[result_key] = (fingerprint, actual)
