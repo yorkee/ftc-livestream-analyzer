@@ -68,8 +68,9 @@ def correct_truncations(window, observed, official_records, event_code, roster_l
         raise ValueError("Official match does not contain four distinct teams")
     if window.get("manual_correction") or window.get("first_assisted_correction"):
         raise ValueError("Previously edited identity requires manual review")
-    if len(observed & expected) < 2:
-        raise ValueError("Truncation requires at least two exact team anchors")
+    exact_teams = observed & expected
+    if not exact_teams:
+        raise ValueError("Truncation requires at least one exact team anchor")
     short, missing = observed - expected, expected - observed
     if any(not any(boundary_digit_missing(a, b) for b in missing) for a in short):
         raise ValueError("Team mismatch is not exclusively single boundary-digit truncation")
@@ -94,8 +95,8 @@ def correct_truncations(window, observed, official_records, event_code, roster_l
     if set(replacements.values()) != missing or len(replacements) != len(missing):
         raise ValueError("Truncation completions are not one-to-one")
 
-    # New windows retain alliance votes. Older windows have the stronger
-    # two-anchor + full-roster checks but no side information to compare.
+    # New windows retain alliance votes. Older windows still require an
+    # exact anchor and the full-roster checks, but have no side information.
     sides = window.get("team_alliance_votes")
     official_sides = {}
     for record in official_records:
@@ -113,7 +114,8 @@ def correct_truncations(window, observed, official_records, event_code, roster_l
                 raise ValueError(f"Alliance evidence disagrees or is insufficient for OCR team {t}")
 
     return {
-        "method": "single_boundary_digit_v1", "event_code": event_code,
+        "method": "single_boundary_digit_v2", "event_code": event_code,
+        "exact_teams": sorted(exact_teams),
         "original_ocr_teams": sorted(observed), "official_teams": sorted(expected),
         "frames_seen": frames, "event_roster_size": len(roster),
         "alliance_checked": bool(sides and len(official_sides) == 4),

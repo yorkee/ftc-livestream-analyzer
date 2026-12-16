@@ -52,6 +52,27 @@ class TruncationTests(unittest.TestCase):
         self.assertEqual(verify(row)["truncation_correction"], row["truncation_correction"])
         self.assertEqual(verify(row, roster=[])["verification_status"], "review")
 
+    def test_one_exact_team_three_unique_boundary_truncations(self):
+        seen = [10024, 6182, 1184, 9250]
+        row = verify(window(seen))
+        self.assertEqual(row["verification_status"], "verified")
+        self.assertEqual(row["team_numbers_seen"], sorted(EXPECTED))
+        self.assertEqual(row["truncation_correction"]["exact_teams"], [10024])
+        self.assertEqual({x["ocr"]: x["official"] for x in row["truncation_correction"]["replacements"]},
+                         {6182: 16182, 1184: 11846, 9250: 19250})
+        self.assertEqual(verify(row)["truncation_correction"], row["truncation_correction"])
+        for roster in (EXPECTED+[6182], EXPECTED+[26182], EXPECTED+[92501]):
+            with self.subTest(roster=roster):
+                self.assertEqual(verify(window(seen), roster=roster)["verification_status"], "review")
+        weak_votes = {str(t): 20 if t != 6182 else 13 for t in seen}
+        self.assertEqual(verify(window(seen, team_number_votes=weak_votes))["verification_status"], "review")
+
+    def test_zero_exact_teams_stays_in_review(self):
+        row = verify(window([1002, 6182, 1184, 9250]))
+        self.assertEqual(row["verification_status"], "review")
+        self.assertNotIn("truncation_correction", row)
+        self.assertIn("at least one exact team anchor", row["verification_reason"])
+
     def test_real_participant_or_ambiguous_completion(self):
         for roster in (EXPECTED+[1184], EXPECTED+[21184], EXPECTED+[19251], []):
             with self.subTest(roster=roster):
@@ -133,11 +154,12 @@ class TruncationTests(unittest.TestCase):
         report = verify_windows(rows, qualifiers, 2026, fixture["event_code"], fixture["video_id"],
                                 roster_lookup=lambda code: set(fixture["roster"]),
                                 playoff_official=playoffs, finals_context=finals)
-        corrected = [(r["match_phase"],r["match_number"]) for r in report if r.get("truncation_correction")]
-        self.assertEqual(corrected, [("qualification",n) for n in (47,50,51,52,55,58,61,65,68,70)] +
-                         [("playoff",n) for n in (1,5,9)])
-        self.assertEqual(sum(r["verification_status"] in ("verified","ocr_validated") for r in report),32)
-        self.assertEqual(sum(r["verification_status"] == "review" for r in report),8)
+        corrected = [(r["match_phase"],r["match_number"]) for r in report if r.get("truncation_correction")
+                     and r["verification_status"] in ("verified","ocr_validated")]
+        self.assertEqual(corrected, [("qualification",n) for n in (47,50,51,52,55,56,58,61,65,68,70)] +
+                         [("playoff",n) for n in (1,3,5,9)])
+        self.assertEqual(sum(r["verification_status"] in ("verified","ocr_validated") for r in report),34)
+        self.assertEqual(sum(r["verification_status"] == "review" for r in report),5)
         self.assertEqual([r["match_number"] for r in report if r["match_phase"] == "finals" and
                           r["verification_status"] == "verified"],[1,2])
         for before, after in zip(rows, report):

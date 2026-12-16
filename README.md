@@ -149,7 +149,9 @@ manual UI verification and automatic archived queue publication use the same
 rules for qualification, division playoff and explicit championship finals:
 
 - Only a single missing leading or trailing digit (at least three observed
-  digits) is eligible; at least two teams must already match exactly.
+  digits) is eligible; at least one team must already match exactly. Up to
+  three distinct boundary-digit corrections are allowed when every check passes.
+  Zero exact teams always requires review.
 - Each of the four observed teams must have at least three votes and appear in
   at least two-thirds of the window's frames. A conflicting event participant
   with at least two votes in one-quarter of frames blocks correction.
@@ -170,7 +172,7 @@ rules for qualification, division playoff and explicit championship finals:
 
 Regression: `tests/fixtures/nw_marie_truncation.json` uses the saved job #133
 v4 window evidence and FIRST's public event roster and playoff labels (API
-numbering simulated, not authenticated). Ten qualifications and three
-playoffs recover safely, with 32 accepted windows, eight review windows and
-eight excluded windows. Both parent finals remain verified. No SQL migration
+numbering simulated, not authenticated). Eleven qualifications and four
+playoffs recover safely, with 34 accepted windows and five review windows.
+Duplicate occurrences are still suppressed. Both parent finals remain verified. No SQL migration
 is required for this analyzer change.
