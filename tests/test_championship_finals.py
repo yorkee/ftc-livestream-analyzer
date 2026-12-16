@@ -173,6 +173,35 @@ class FinalsTests(unittest.TestCase):
             CompetitionQueue("https://example.invalid", "test")._publication_counts([job])
         self.assertEqual(job["published_recordings"], 1)
         self.assertEqual(job["display_status"], "published")
+        job["result_summary"] = {"publication_status": "partially_published",
+                                 "verification_review_count": 1}
+        with patch("ftc_analyzer.competition_queue.requests.get", side_effect=[event_response, videos]):
+            CompetitionQueue("https://example.invalid", "test")._publication_counts([job])
+        self.assertEqual(job["display_status"], "partially_published")
+
+    def test_queue_publishes_verified_finals_despite_bad_qualification(self):
+        # Replay the real Woodie finals evidence and simulate the unrelated
+        # qualification review that previously blocked job 124 entirely.
+        observed = windows()
+        qual = dict(observed[0], match_phase="qualification", match_number=60)
+        official_qual = dict(official(60, [1, 2, 3, 4]), tournamentLevel="qual")
+        job = dict(id=124, season_year=2026, event_code=WOODIE, youtube_video_id=VIDEO)
+        publisher = Mock()
+        count = dict(insert_count=3, update_count=0, skip_count=0, review_count=0)
+        publisher.publish.side_effect = [count, count]
+        with TemporaryDirectory() as temp, patch("ftc_analyzer.queue_publication.fetch_official_matches",
+                                                  return_value=[official_qual]), patch(
+            "ftc_analyzer.championship_finals.fetch_finals_context",
+            return_value=FinalsContext(PARENT, tuple(official(n) for n in range(1, 4)))
+        ):
+            result = auto_publish(job, [qual, *observed], Path(temp), Mock(), "user", "token", publisher)
+            report = json.loads((Path(temp) / "verification_report.json").read_text())
+        self.assertEqual([r["verification_status"] for r in report], ["review", "verified", "verified", "verified"])
+        self.assertEqual(result["publication_status"], "partially_published")
+        self.assertEqual(result["verification_review_count"], 1)
+        actual = publisher.publish.call_args.args[0]
+        self.assertEqual([(w["target_event_code"], w["official_match_number"], w["first_series"])
+                          for w in actual], [(PARENT, n, 1) for n in range(1, 4)])
 
     def test_queue_preserves_source_job_and_updates_live(self):
         publisher = Mock()

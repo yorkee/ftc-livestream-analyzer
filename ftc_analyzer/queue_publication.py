@@ -1,9 +1,27 @@
-"""Fail-closed publication for completed queue OCR."""
+"""Publish verified queue windows; retain unresolved verification rows for review."""
 from collections import Counter
 import json
 import os
 from .match_verification import fetch_official_matches, verify_windows, verify_with_first
 from .publication import Publisher, ACCEPTED
+
+
+REVIEW_STATUSES = {"review", "suspected_invalid"}
+
+
+def publication_summary(report, result):
+    """A partial publication is successful for validated rows, not for the whole report."""
+    counts = Counter(r["verification_status"] for r in report)
+    unresolved = sum(counts[s] for s in REVIEW_STATUSES)
+    return {
+        "published": True,
+        "publication_status": "partially_published" if unresolved else "published",
+        "verification_counts": dict(counts),
+        "verification_review_count": unresolved,
+        "insert_count": result.get("insert_count", 0),
+        "skip_count": result.get("skip_count", 0),
+        "update_count": result.get("update_count", 0),
+    }
 
 
 def auto_publish(job, windows, folder, notify, username="", token="", publisher=None):
@@ -27,14 +45,12 @@ def auto_publish(job, windows, folder, notify, username="", token="", publisher=
     else:
         report = verify_windows(windows, official, season, event, job["youtube_video_id"])
     save("verification_report.json", report)
-    counts = Counter(r["verification_status"] for r in report)
-    # Match the manual publication workflow: only validated rows reach the RPC.
-    # Excluded, duplicate and unresolved rows remain in the saved report.
-    if counts["review"]:
-        raise ValueError(f"{counts['review']} eligible windows require verification review; see verification_report.json")
+    # As with manual publication, verification-review rows never reach the RPC.
+    # Keep the complete report so unresolved windows can be reviewed and retried.
     eligible = [r for r in report if r["verification_status"] in ACCEPTED]
     if not eligible:
-        raise ValueError("No eligible verified match windows")
+        unresolved = sum(r["verification_status"] in REVIEW_STATUSES for r in report)
+        raise ValueError(f"No eligible verified match windows ({unresolved} require review); see verification_report.json")
     publisher = publisher or Publisher()
     notify(97, "Publication dry run")
     preview = publisher.publish(eligible, dry_run=True, processing_job_id=job["id"])
@@ -55,7 +71,6 @@ def auto_publish(job, windows, folder, notify, username="", token="", publisher=
         save("publication_result.json", result)
         inserts, skips, _, updates = check(result)
     else:
-        result = {"status": "already_published", "insert_count": 0, "skip_count": skips}
+        result = {**preview, "status": "already_published"}
         save("publication_result.json", result)
-    return {"published": True, "verification_counts": dict(counts),
-            "insert_count": inserts, "skip_count": skips, "update_count": updates}
+    return publication_summary(report, result)

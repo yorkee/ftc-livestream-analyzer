@@ -34,7 +34,7 @@ class CompetitionQueue:
     def list_jobs(self, status=None, limit=200, offset=0):
         params = {"select": "*", "order": "priority.desc,created_at.asc,id.asc",
                   "limit": limit, "offset": offset}
-        if status in ("completed", "published", "not_validated"):
+        if status in ("completed", "published", "partially_published", "not_validated"):
             params.update(status="eq.completed", offset=0, limit=200)
             rows = []
             while True:
@@ -130,7 +130,10 @@ class CompetitionQueue:
                     count += finals_counts[(row["youtube_video_id"], parent)]
                 row["published_recordings"] = count
                 if count:
-                    row["display_status"] = "published"
+                    summary = row.get("result_summary") or {}
+                    row["display_status"] = ("partially_published"
+                                             if summary.get("publication_status") == "partially_published"
+                                             else "published")
                 else:
                     row["display_status"] = "not_validated"
 
@@ -331,7 +334,6 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
             from .queue_publication import auto_publish
             try:
                 summary.update(auto_publish(completed_job, windows, root / "ocr", notify, username, token))
-                summary["publication_status"] = "published"
             except Exception as exc:
                 traceback.print_exc()
                 summary["publication_error"] = f"{type(exc).__name__}: {exc}"
@@ -339,7 +341,8 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
                 notify(100, "Not Validated Yet")
                 return summary
             queue.record_publication(completed_job, summary)
-        notify(100, "Published" if summary["published"] else "Not Validated Yet")
+        notify(100, {"published": "Published", "partially_published": "Published; review remaining"}.get(
+            summary["publication_status"], "Not Validated Yet"))
         return summary
     except Exception as exc:
         traceback.print_exc()

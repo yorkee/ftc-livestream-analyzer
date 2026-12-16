@@ -25,10 +25,23 @@ class QueuePublicationTests(unittest.TestCase):
         self.assertTrue(result["published"])
         self.assertEqual([c.kwargs["dry_run"] for c in calls], [True, False])
 
-    def test_review_blocks_all_writes(self):
+    def test_review_only_never_writes(self):
         result, calls = self.run_case([dict(verification_status="review")], {})
         self.assertIsNone(result)
         self.assertEqual(calls, [])
+
+    def test_verified_rows_publish_without_review_rows(self):
+        eligible = [dict(verification_status="verified", match_number=2, match_phase="finals"),
+                    dict(verification_status="ocr_validated", match_number=3, match_phase="playoff")]
+        review = [dict(verification_status="review", match_number=60),
+                  dict(verification_status="suspected_invalid", match_number=61)]
+        counts = dict(insert_count=1, skip_count=1, review_count=0)
+        result, calls = self.run_case(eligible + review, counts, counts)
+        self.assertTrue(result["published"])
+        self.assertEqual(result["publication_status"], "partially_published")
+        self.assertEqual(result["verification_review_count"], 2)
+        self.assertEqual([c.args[0] for c in calls], [eligible, eligible])
+        self.assertEqual([c.kwargs["dry_run"] for c in calls], [True, False])
 
     def test_preview_review_blocks_write(self):
         result, calls = self.run_case([dict(verification_status="verified")],
@@ -40,4 +53,5 @@ class QueuePublicationTests(unittest.TestCase):
         result, calls = self.run_case([dict(verification_status="ocr_validated")],
                                       dict(insert_count=0, skip_count=1, review_count=0))
         self.assertTrue(result["published"])
+        self.assertEqual(result["publication_status"], "published")
         self.assertEqual(len(calls), 1)

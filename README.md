@@ -96,6 +96,11 @@ recording and completed queue job remain attached to the source division.
   be unique and is preserved unchanged.
   A missing/ambiguous result or API failure stays in review; never infer the
   winners or create a third game merely because a series might need one.
+- Queue publication sends only verified or OCR-validated windows to the RPC.
+  Remaining verification review/suspected-invalid rows are retained in the
+  report and the job is marked partially published; retrying the completed job
+  can publish corrected windows without redoing OCR. Database dry-run reviews
+  still block the entire proposed write to preserve transactional consistency.
 - Either division stream can contain some or all finals. No requirement to
   find every final in a single recording. The database reuses official match
   identities and allows other recordings, with existing occurrence deduplication.

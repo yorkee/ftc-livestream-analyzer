@@ -7,9 +7,9 @@ from .competition_queue import CompetitionQueue, process_job, process_batch, reb
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
-    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published means at least one match recording for this season and video exists in the source event or its championship finals.")
+    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published recordings include the source event and its championship finals. Partially published means validated matches were published but other windows still require review.")
     auto_publication = st.checkbox("Automatically validate and publish queue jobs", value=True)
-    status = st.selectbox("Job status", ["All", "pending", "not_validated", "published", "processing", "failed"])
+    status = st.selectbox("Job status", ["All", "pending", "not_validated", "partially_published", "published", "processing", "failed"])
     page = st.number_input("Queue page", min_value=1, value=1, step=1)
     refresh = st.button("Refresh queue")
     try:
@@ -83,7 +83,9 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     st.caption(f"Status: {job['display_status'].replace('not_validated', 'Not Validated Yet')} · {job['published_recordings']} published recordings")
     if job.get("last_error"):
         st.error(job["last_error"])
-    if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published")):
+    if job.get("display_status") == "partially_published":
+        st.warning(f"{(job.get('result_summary') or {}).get('verification_review_count', 0)} windows still need verification review. Published matches are not blocked.")
+    if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published") or job.get("display_status") == "partially_published"):
         st.json(job["result_summary"])
     def show_results():
         folder = Path(data_dir) / "competition_queue" / str(selected) / str(job["attempts"]) / "ocr"

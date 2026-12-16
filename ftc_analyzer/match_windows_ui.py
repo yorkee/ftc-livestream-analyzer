@@ -320,7 +320,8 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
                 from .competition_queue import CompetitionQueue
                 summary = dict(queue_job.get("result_summary") or {})
                 summary.pop("publication_error", None)
-                summary.update(published=True, publication_status="published", verification_counts=dict(Counter(r["verification_status"] for r in report)), insert_count=actual["insert_count"], skip_count=actual["skip_count"])
+                from .queue_publication import publication_summary
+                summary.update(publication_summary(report, actual))
                 CompetitionQueue().record_publication(queue_job, summary)
                 st.session_state.pop("queue_page_cache", None)
             st.session_state[result_key] = (fingerprint, actual)
