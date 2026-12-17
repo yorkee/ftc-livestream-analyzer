@@ -7,6 +7,10 @@ from urllib.parse import urlparse, parse_qs
 def parse_label(text):
     qual = re.search(r'\bQualification\s+(\d{1,3})(?:\s+of\s+(\d{1,3}))?\b', text, re.I)
     playoff = re.search(r'\bPlayoff\s+Match\s+(\d{1,3})\b', text, re.I)
+    from ftc_analyzer.match_labels import finals_number
+    final = finals_number(text)
+    if final is not None:
+        return ("finals", final, None) if not qual and not playoff else None
     if bool(qual) == bool(playoff):
         return None
     if qual:
@@ -131,13 +135,17 @@ def capture():
                     return
                 for attempt in range(3):
                     try:
-                        preview = publisher.publish([record], dry_run=True)
+                        verified_record = record
+                        if record.get("match_phase") == "finals":
+                            from ftc_analyzer.match_verification import verify_live_final
+                            verified_record = verify_live_final(record, os.getenv("FIRST_API_USERNAME"), os.getenv("FIRST_API_TOKEN"))
+                        preview = publisher.publish([verified_record], dry_run=True)
                         if preview.get("review_count"):
                             result = {"status": "review", "preview": preview}
                         elif a.preview_publish:
                             result = {"status": "preview", "preview": preview}
                         else:
-                            result = {"status": "published", "result": publisher.publish([record], dry_run=False)}
+                            result = {"status": "published", "result": publisher.publish([verified_record], dry_run=False)}
                         break
                     except Exception as exc:
                         result = {"status": "failed", "error": str(exc)}
@@ -195,7 +203,7 @@ def capture():
                                 start = window.get("estimated_start_seconds")
                                 if (start is None or window.get("needs_review")
                                         or window.get("start_estimate_samples", 0) < 3
-                                        or window.get("match_phase") not in ("qualification", "playoff")
+                                        or window.get("match_phase") not in ("qualification", "playoff", "finals")
                                         or not window.get("countdown_progression")):
                                     continue
                                 if any(abs(start - old) <= 30 for old in emitted):
@@ -241,7 +249,7 @@ def capture():
                                 }
                                 if a.auto_publish or a.preview_publish:
                                     record.update(season_year=a.season, event_code=a.event, youtube_video_id=video_id,
-                                                  verification_status="ocr_validated", eligible_for_verification=True,
+                                                  verification_status="pending_first" if window["match_phase"] == "finals" else "ocr_validated", eligible_for_verification=True,
                                                   window_classification="played", publication_eligible=True)
                                 matches.write(json.dumps(record) + "\n")
                                 matches.flush()

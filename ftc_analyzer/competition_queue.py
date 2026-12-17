@@ -34,7 +34,7 @@ class CompetitionQueue:
     def list_jobs(self, status=None, limit=200, offset=0):
         params = {"select": "*", "order": "priority.desc,created_at.asc,id.asc",
                   "limit": limit, "offset": offset}
-        if status in ("completed", "published", "not_validated"):
+        if status in ("completed", "published", "partially_published", "not_validated"):
             params.update(status="eq.completed", offset=0, limit=200)
             rows = []
             while True:
@@ -83,9 +83,20 @@ class CompetitionQueue:
         for year, jobs in groups.items():
             ids = sorted({row["youtube_video_id"] for row in jobs})
             counts = Counter()
+            finals_counts = Counter()
+            parents = {}
+            codes = sorted({row["event_code"] for row in jobs})
+            for i in range(0, len(codes), 50):
+                response = requests.get(self.url.rsplit("/", 1)[0] + "/ftc_events",
+                    params={"select": "event_code,parent_event_code", "season_year": f"eq.{year}",
+                            "event_code": "in.(" + ",".join(json.dumps(code) for code in codes[i:i+50]) + ")"},
+                    headers=self.headers, timeout=30)
+                if not response.ok:
+                    raise RuntimeError("Publication parent event lookup unavailable")
+                parents.update({event["event_code"]: event.get("parent_event_code") for event in response.json()})
             for i in range(0, len(ids), 50):
                 params = {
-                    "select": "youtube_video_id,ftc_matches!inner(event_code)",
+                    "select": "youtube_video_id,ftc_matches!inner(event_code,match_phase,first_series)",
                     "youtube_video_id": "in.(" + ",".join(json.dumps(v) for v in ids[i:i+50]) + ")",
                     "ftc_matches.season_year": f"eq.{year}",
                     "order": "id.asc",
@@ -102,7 +113,11 @@ class CompetitionQueue:
                     if not total.isdigit():
                         raise RuntimeError("Publication status count unavailable")
                     for video in batch:
-                        counts[(video["youtube_video_id"], video["ftc_matches"]["event_code"])] += 1
+                        match = video["ftc_matches"]
+                        key = (video["youtube_video_id"], match["event_code"])
+                        counts[key] += 1
+                        if match.get("match_phase") == "playoff" and (match.get("first_series") or 0) > 0:
+                            finals_counts[key] += 1
                     params["offset"] += len(batch)
                     if params["offset"] >= int(total):
                         break
@@ -110,9 +125,15 @@ class CompetitionQueue:
                         raise RuntimeError("Publication status pagination incomplete")
             for row in jobs:
                 count = counts[(row["youtube_video_id"], row["event_code"])]
+                parent = parents.get(row["event_code"])
+                if parent and parent != row["event_code"]:
+                    count += finals_counts[(row["youtube_video_id"], parent)]
                 row["published_recordings"] = count
                 if count:
-                    row["display_status"] = "published"
+                    summary = row.get("result_summary") or {}
+                    row["display_status"] = ("partially_published"
+                                             if summary.get("publication_status") == "partially_published"
+                                             else "published")
                 else:
                     row["display_status"] = "not_validated"
 
@@ -167,6 +188,30 @@ class CompetitionQueue:
                            {"status": "pending", "progress_percent": 0,
                             "completed_at": None, "locked_by": None,
                             "locked_at": None, "lease_expires_at": None})
+
+
+def rebuild_saved_job_windows(job, rows):
+    """Rebuild a completed attempt from cached OCR without a download or Tesseract."""
+    from collections import Counter
+    from .video_ocr import build_observed_match_windows
+    if not isinstance(rows, list) or len(rows) < 2:
+        raise ValueError("Saved OCR requires at least two frames")
+    times = [r["timestamp_seconds"] for r in rows]
+    if any(isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t < float("inf") for t in times):
+        raise ValueError("Invalid saved OCR timestamp")
+    gaps = [b-a for a,b in zip(times, times[1:])]
+    if any(g <= 0 or g != int(g) for g in gaps):
+        raise ValueError("Saved OCR timestamps must increase in whole seconds")
+    interval = int(Counter(gaps).most_common(1)[0][0])
+    windows = build_observed_match_windows(rows, interval)
+    video = job["youtube_video_id"]
+    for w in windows:
+        offset = w.get("start_offset_seconds")
+        if offset is None:
+            offset = w["first_seen_seconds"]
+        w.update(season_year=job["season_year"], event_code=job["event_code"],
+                 youtube_video_id=video, youtube_link=f"https://www.youtube.com/watch?v={video}&t={int(offset)}s")
+    return windows
 
 
 def process_job(queue, selected, data_dir, interval=10, max_height=720,
@@ -289,7 +334,6 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
             from .queue_publication import auto_publish
             try:
                 summary.update(auto_publish(completed_job, windows, root / "ocr", notify, username, token))
-                summary["publication_status"] = "published"
             except Exception as exc:
                 traceback.print_exc()
                 summary["publication_error"] = f"{type(exc).__name__}: {exc}"
@@ -297,7 +341,8 @@ def process_job(queue, selected, data_dir, interval=10, max_height=720,
                 notify(100, "Not Validated Yet")
                 return summary
             queue.record_publication(completed_job, summary)
-        notify(100, "Published" if summary["published"] else "Not Validated Yet")
+        notify(100, {"published": "Published", "partially_published": "Published; review remaining"}.get(
+            summary["publication_status"], "Not Validated Yet"))
         return summary
     except Exception as exc:
         traceback.print_exc()

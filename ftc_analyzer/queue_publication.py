@@ -1,9 +1,30 @@
-"""Fail-closed publication for completed queue OCR."""
+"""Publish verified queue windows; retain unresolved verification rows for review."""
 from collections import Counter
 import json
 import os
-from .match_verification import fetch_official_matches, verify_windows
-from .publication import Publisher, ACCEPTED
+from .match_verification import fetch_official_matches, verify_with_first
+from .publication import Publisher, ACCEPTED, select_publication_subset, validate_publication_counts
+
+
+REVIEW_STATUSES = {"review", "suspected_invalid"}
+
+
+def publication_summary(report, result, deferred=()):
+    """A partial publication is successful for validated rows, not for the whole report."""
+    counts = Counter(r["verification_status"] for r in report)
+    unresolved = sum(counts[s] for s in REVIEW_STATUSES)
+    return {
+        "published": True,
+        "publication_status": "partially_published" if unresolved or deferred else "published",
+        "verification_counts": dict(counts),
+        "verification_review_count": unresolved,
+        "duplicate_ignored_count": counts["duplicate"],
+        "database_review_count": sum(r["action"] == "review" for r in deferred),
+        "database_deferred_count": len(deferred),
+        "insert_count": result.get("insert_count", 0),
+        "skip_count": result.get("skip_count", 0),
+        "update_count": result.get("update_count", 0),
+    }
 
 
 def auto_publish(job, windows, folder, notify, username="", token="", publisher=None):
@@ -19,38 +40,37 @@ def auto_publish(job, windows, folder, notify, username="", token="", publisher=
         raise ValueError("FIRST credentials missing")
     season, event = int(job["season_year"]), job["event_code"].upper()
     notify(96, "Validating against FIRST")
-    official = fetch_official_matches(season, event, username, token)
-    report = verify_windows(windows, official, season, event, job["youtube_video_id"])
+    has_qual = any(w.get("match_phase") == "qualification" for w in windows)
+    official = [] if not has_qual else fetch_official_matches(season, event, username, token)
+    report = verify_with_first(windows, official, season, event, job["youtube_video_id"], username, token)
     save("verification_report.json", report)
-    counts = Counter(r["verification_status"] for r in report)
-    # Match the manual publication workflow: only validated rows reach the RPC.
-    # Excluded, duplicate and unresolved rows remain in the saved report.
-    if counts["review"]:
-        raise ValueError(f"{counts['review']} eligible windows require verification review; see verification_report.json")
+    # As with manual publication, verification-review rows never reach the RPC.
+    # Keep the complete report so unresolved windows can be reviewed and retried.
     eligible = [r for r in report if r["verification_status"] in ACCEPTED]
     if not eligible:
-        raise ValueError("No eligible verified match windows")
+        unresolved = sum(r["verification_status"] in REVIEW_STATUSES for r in report)
+        raise ValueError(f"No eligible verified match windows ({unresolved} require review); see verification_report.json")
     publisher = publisher or Publisher()
     notify(97, "Publication dry run")
     preview = publisher.publish(eligible, dry_run=True, processing_job_id=job["id"])
     save("publication_preview.json", preview)
 
-    def check(result):
-        values = [result.get(k) for k in ("insert_count", "skip_count", "review_count")]
-        if any(type(v) is not int or v < 0 for v in values):
-            raise ValueError("Invalid publication counts")
-        if values[2] or sum(values) != len(eligible):
-            raise ValueError("Publication requires review or has incomplete counts")
-        return values
-
-    inserts, skips, _ = check(preview)
-    if inserts:
+    selected, deferred = select_publication_subset(eligible, preview)
+    save("publication_deferred.json", deferred)
+    if not selected:
+        save("publication_selected_preview.json", None)
+        raise ValueError("No independent recordings passed database review; see publication_preview.json")
+    if deferred:
+        notify(98, f"Rechecking {len(selected)} independent recordings; {len(deferred)} deferred")
+        preview = publisher.publish(selected, dry_run=True, processing_job_id=job["id"])
+    save("publication_selected_preview.json", preview)
+    counts = validate_publication_counts(preview, len(selected))
+    if counts["insert"] or counts["update"]:
         notify(99, "Publishing verified matches")
-        result = publisher.publish(eligible, dry_run=False, processing_job_id=job["id"])
+        result = publisher.publish(selected, dry_run=False, processing_job_id=job["id"])
         save("publication_result.json", result)
-        inserts, skips, _ = check(result)
+        validate_publication_counts(result, len(selected))
     else:
-        result = {"status": "already_published", "insert_count": 0, "skip_count": skips}
+        result = {**preview, "status": "already_published"}
         save("publication_result.json", result)
-    return {"published": True, "verification_counts": dict(counts),
-            "insert_count": inserts, "skip_count": skips}
+    return publication_summary(report, result, deferred)

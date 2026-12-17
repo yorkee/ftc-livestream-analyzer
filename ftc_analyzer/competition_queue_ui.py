@@ -2,14 +2,14 @@ import json
 from pathlib import Path
 import streamlit as st
 from .match_windows_ui import render_match_windows, render_verification
-from .competition_queue import CompetitionQueue, process_job, process_batch
+from .competition_queue import CompetitionQueue, process_job, process_batch, rebuild_saved_job_windows
 
 
 def render_competition_queue(data_dir, interval, max_height, username="", token=""):
     st.header("Competition Queue")
-    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published means at least one match recording for this season, event and video exists in Supabase.")
+    st.caption("Verified recordings queued by the directory. Queue processing automatically validates and publishes eligible recordings. Published recordings include the source event and its championship finals. Partially published means validated matches were published but other windows still require review.")
     auto_publication = st.checkbox("Automatically validate and publish queue jobs", value=True)
-    status = st.selectbox("Job status", ["All", "pending", "not_validated", "published", "processing", "failed"])
+    status = st.selectbox("Job status", ["All", "pending", "not_validated", "partially_published", "published", "processing", "failed"])
     page = st.number_input("Queue page", min_value=1, value=1, step=1)
     refresh = st.button("Refresh queue")
     try:
@@ -83,7 +83,12 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
     st.caption(f"Status: {job['display_status'].replace('not_validated', 'Not Validated Yet')} · {job['published_recordings']} published recordings")
     if job.get("last_error"):
         st.error(job["last_error"])
-    if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published")):
+    if job.get("display_status") == "partially_published":
+        summary = job.get("result_summary") or {}
+        st.warning(f"{summary.get('verification_review_count', 0)} windows need verification review; "
+                   f"{summary.get('database_deferred_count', 0)} recordings were deferred by database checks. "
+                   "Published matches are not blocked.")
+    if job.get("result_summary") and (job.get("last_error") or not job["result_summary"].get("published") or job.get("display_status") == "partially_published"):
         st.json(job["result_summary"])
     def show_results():
         folder = Path(data_dir) / "competition_queue" / str(selected) / str(job["attempts"]) / "ocr"
@@ -96,9 +101,31 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
         saved_report = folder / "verification_report.json"
         if saved_report.is_file():
             st.download_button("Download previous verification report", saved_report.read_bytes(), file_name="verification_report.json", key=f"report_{selected}")
+        for name in ("publication_preview.json", "publication_deferred.json", "publication_selected_preview.json"):
+            artifact = folder / name
+            if artifact.is_file():
+                st.download_button(f"Download {name}", artifact.read_bytes(), file_name=name,
+                                   key=f"{name}_{selected}_{folder.parent.name}")
         if raw.is_file():
             st.download_button("Download saved OCR results", raw.read_bytes(), file_name="results.json", mime="application/json", key=f"raw_{selected}")
         path = folder / "windows.json"
+        # Preserve previous reports, windows and manual edits. Rebuild explicitly
+        # from the same attempt's cached OCR, with the new window version.
+        from .video_ocr import MATCH_WINDOW_VERSION
+        rebuilt = folder / f"windows_v{MATCH_WINDOW_VERSION}.json"
+        if raw.is_file() and st.button("Rebuild match windows from saved OCR (no download or OCR)", key=f"rebuild_{selected}_{folder.parent.name}"):
+            try:
+                rows = json.loads(raw.read_text(encoding="utf-8"))
+                windows = rebuild_saved_job_windows(job, rows)
+                tmp = rebuilt.with_suffix(".tmp")
+                tmp.write_text(json.dumps(windows, indent=2), encoding="utf-8")
+                tmp.replace(rebuilt)
+                st.success(f"Rebuilt {len(windows)} windows; original windows and reports retained.")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                st.warning(f"Rebuild failed: {exc}")
+        if rebuilt.is_file():
+            if st.checkbox("Use rebuilt match windows", value=True, key=f"use_rebuilt_{selected}_{folder.parent.name}"):
+                path = rebuilt
         if not path.is_file():
             st.info("Candidate match results are not available on this computer.")
             return
@@ -107,7 +134,7 @@ def render_competition_queue(data_dir, interval, max_height, username="", token=
             if not isinstance(windows, list) or not windows or any(not isinstance(w, dict) or w.get("event_code") != job["event_code"] or w.get("season_year") != job["season_year"] or w.get("youtube_video_id") != job["youtube_video_id"] for w in windows):
                 raise ValueError("Saved windows do not match queue identity")
             render_match_windows(windows, job["video_url"], f"queue_{selected}_{job['attempts']}")
-            st.download_button("Download saved windows", path.read_bytes(), file_name="windows.json", mime="application/json", key=f"windows_{selected}")
+            st.download_button("Download saved windows", path.read_bytes(), file_name=path.name, mime="application/json", key=f"windows_{selected}")
             if job["status"] == "completed":
                 st.subheader("Review / Resume — Verify match windows")
                 # Publication can occur inside verification; do not reuse this snapshot on the next rerun.

@@ -156,6 +156,8 @@ def review_windows(windows, season, event, url, key, report=None):
         official = st.session_state.get(key + "_official")
         if official and official[0] == (int(season), event, url):
             suggestions = suggest_corrections(rows, official[1], season, event, video_id(url))
+            if report is not None:
+                suggestions = [item for item in suggestions if report[item["row"]].get("verification_status") not in ("verified", "ocr_validated", "duplicate")]
             if suggestions:
                 st.write("FIRST-assisted identity corrections")
                 st.dataframe(pd.DataFrame([{**item, "row": item["row"] + 1} for item in suggestions]), use_container_width=True)
@@ -183,8 +185,13 @@ def review_windows(windows, season, event, url, key, report=None):
         if report is not None:
             table["status"] = [r.get("verification_status") for r in report]
             table["reason"] = [r.get("verification_reason") for r in report]
+            table["target_event"] = [r.get("target_event_code") or r.get("event_code") for r in report]
             table["official_teams"] = [", ".join(map(str, r.get("official_teams") or [])) for r in report]
-            table = table[["phase", "match", "status", "reason", "teams", "official_teams", "start_seconds", "classification", "corrected", "first_seen", "youtube_link"]]
+            table = table[["phase", "match", "target_event", "status", "reason", "teams", "official_teams", "start_seconds", "classification", "corrected", "first_seen", "youtube_link"]]
+            # Preserve original row indexes for editing but hide ignored duplicate rows.
+            table = table[table["status"] != "duplicate"]
+            table_revision += "_" + hashlib.sha256(json.dumps(
+                [r.get("verification_status") for r in report]).encode()).hexdigest()[:8]
         table.insert(0, "Edit", False)
         edited_table = st.data_editor(table, use_container_width=True, height=480,
             key=prefix+("_verified" if report is not None else "")+"_table_"+table_revision, hide_index=True,
@@ -205,8 +212,8 @@ def review_windows(windows, season, event, url, key, report=None):
         form = prefix + ("_verified" if report is not None else "") + str(selected) + revision
         with st.form(form):
             number = st.number_input("Match number", min_value=1, value=max(1,int(row.get("match_number") or 1)))
-            phases = ["qualification", "playoff"]
-            match_phase = st.selectbox("Phase", phases, index=int(row.get("match_phase") == "playoff"))
+            phases = ["qualification", "playoff", "finals"]
+            match_phase = st.selectbox("Phase", phases, index=phases.index(row["match_phase"]) if row.get("match_phase") in phases else 0)
             teams = st.text_input("Four team numbers (comma separated)", value=", ".join(map(str,row.get("team_numbers_seen") or [])))
             start = st.number_input("Start timestamp (seconds)", min_value=0, value=int(row.get("estimated_start_seconds") or row.get("first_seen_seconds") or 0))
             classes = ["played", "waiting", "practice_candidate", "ocr_error_candidate", "needs_review"]
@@ -237,6 +244,7 @@ def review_windows(windows, season, event, url, key, report=None):
                         edited.update(first_seen_seconds=int(start), first_seen=edited["estimated_start"])
                 elif selected == -1:
                     raise ValueError("New recordings must be confirmed played")
+                edited.pop("truncation_correction", None)
                 edited.update(window_classification=classification, eligible_for_verification=classification=="played",
                               needs_review=classification=="needs_review",
                               manual_correction={"original":original,"reason":reason.strip(),"confirmed_played":classification=="played" and confirmed})
@@ -262,9 +270,12 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
     import os
     import requests
     from ftc_analyzer.match_verification import video_id
+    from ftc_analyzer.publication import select_publication_subset, validate_publication_counts
     st.subheader("Publish to Supabase")
     eligible = [r for r in report if r.get("verification_status") in ("verified", "ocr_validated")]
-    st.caption(f"{len(eligible)} eligible recordings; {len(report)-len(eligible)} excluded or requiring verification review.")
+    duplicates = sum(r.get("verification_status") == "duplicate" for r in report)
+    st.caption(f"{len(eligible)} eligible recordings; {duplicates} duplicates ignored; "
+               f"{len(report)-len(eligible)-duplicates} excluded or requiring verification review.")
     endpoint = os.environ.get("SUPABASE_URL", "").rstrip("/")
     secret = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
     if not endpoint or not secret:
@@ -273,17 +284,16 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
     if not eligible:
         return
     if queue_job and any(r.get("verification_status") not in ("verified", "ocr_validated", "excluded", "duplicate") for r in report):
-        st.warning("Resolve remaining verification issues before publishing the queue job.")
-        return
+        st.warning("Unresolved verification rows remain in review; independent validated matches can be published.")
     payload = dict(p_season_year=int(season), p_event_code=event, p_youtube_video_id=video_id(url),
                    p_windows=eligible, p_processing_job_id=job_id)
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-    preview_key = key + "_publication_preview"
+    preview_key = key + "_publication_subset_preview_v1"
     result_key = key + "_publication_result"
-    def call(dry_run):
+    def call(dry_run, rows):
         response = requests.post(endpoint + "/rest/v1/rpc/publish_ftc_match_windows",
             headers={"apikey":secret,"Authorization":"Bearer "+secret},
-            json={**payload,"p_dry_run":dry_run}, timeout=90)
+            json={**payload,"p_windows":rows,"p_dry_run":dry_run}, timeout=90)
         if not response.ok:
             raise ValueError(f"Publication API HTTP {response.status_code}: {response.text[:1500]}")
         result = response.json()
@@ -294,32 +304,50 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
         st.session_state.pop(preview_key,None)
         st.session_state.pop(result_key,None)
         try:
-            st.session_state[preview_key] = (fingerprint, call(True))
+            full_preview = call(True, eligible)
+            selected, deferred = select_publication_subset(eligible, full_preview)
+            preview = call(True, selected) if deferred and selected else full_preview
+            st.session_state[preview_key] = (fingerprint, full_preview, selected, deferred, preview)
         except (requests.RequestException, ValueError) as exc:
             st.error(f"Preview failed: {exc}")
     saved = st.session_state.get(preview_key)
     if not saved or saved[0] != fingerprint:
         return
-    preview = saved[1]
-    for col, label, field in zip(st.columns(3), ("To insert","Existing / duplicate","Review"), ("insert_count","skip_count","review_count")):
+    _, full_preview, selected, deferred, preview = saved
+    st.dataframe(pd.DataFrame(full_preview["results"]), use_container_width=True)
+    st.download_button("Download full publication preview", json.dumps(full_preview, indent=2),
+                       file_name="publication_preview.json", mime="application/json", key=key+"_full_preview_download")
+    if deferred:
+        st.warning(f"{len(deferred)} recordings are deferred by database checks. "
+                   f"{len(selected)} independent recordings have been selected for a fresh dry run.")
+        st.dataframe(pd.DataFrame(deferred), use_container_width=True)
+        st.download_button("Download deferred recordings", json.dumps(deferred, indent=2),
+                           file_name="publication_deferred.json", mime="application/json", key=key+"_deferred_download")
+    if not selected:
+        st.info("No independent recordings passed database review.")
+        return
+    if deferred:
+        st.subheader("Publication subset — rechecked")
+        st.dataframe(pd.DataFrame(preview["results"]), use_container_width=True)
+    for col, label, field in zip(st.columns(4), ("To insert","To update","Existing / duplicate","Review"), ("insert_count","update_count","skip_count","review_count")):
         col.metric(label, preview.get(field,0))
-    st.dataframe(pd.DataFrame(preview["results"]), use_container_width=True)
-    if preview.get("review_count"):
-        st.warning("The database applies additional identity and gameplay checks. Resolve rejected recordings before publishing this batch.")
-    confirmed = st.checkbox("I reviewed this preview and authorize database writes", key=key+"_confirm_"+fingerprint)
-    def complete_counts(result):
-        counts = [result.get(k) for k in ("insert_count", "skip_count", "review_count")]
-        return all(type(n) is int and n >= 0 for n in counts) and counts[2] == 0 and sum(counts) == len(eligible)
-    if st.button("Publish to Supabase", key=key+"_publish_"+fingerprint, disabled=not confirmed or not complete_counts(preview) or (not queue_job and not preview.get("insert_count"))):
+    try:
+        counts = validate_publication_counts(preview, len(selected))
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    confirmed = st.checkbox(f"Authorize publication of these {len(selected)} rechecked recordings; deferred rows stay unpublished",
+                           key=key+"_confirm_subset_"+fingerprint)
+    if st.button("Publish to Supabase", key=key+"_publish_subset_"+fingerprint, disabled=not confirmed or (not queue_job and not (counts["insert"] or counts["update"]))):
         try:
-            actual = call(False) if preview.get("insert_count") else preview
-            if not complete_counts(actual):
-                raise ValueError("Publication counts incomplete")
+            actual = call(False, selected) if counts["insert"] or counts["update"] else preview
+            validate_publication_counts(actual, len(selected))
             if queue_job:
                 from .competition_queue import CompetitionQueue
+                from .queue_publication import publication_summary
                 summary = dict(queue_job.get("result_summary") or {})
                 summary.pop("publication_error", None)
-                summary.update(published=True, publication_status="published", verification_counts=dict(Counter(r["verification_status"] for r in report)), insert_count=actual["insert_count"], skip_count=actual["skip_count"])
+                summary.update(publication_summary(report, actual, deferred))
                 CompetitionQueue().record_publication(queue_job, summary)
                 st.session_state.pop("queue_page_cache", None)
             st.session_state[result_key] = (fingerprint, actual)
@@ -334,8 +362,8 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
 
 
 def render_verification(username, token, context=None, key="verify"):
-    from ftc_analyzer.match_verification import fetch_official_matches, verify_windows, video_id
-    st.caption("Read-only validation: official FIRST qualification verification and OCR-only playoff validation. No OCR or database writes.")
+    from ftc_analyzer.match_verification import fetch_official_matches, verify_with_first, video_id
+    st.caption("Read-only validation: official FIRST qualification, playoff and finals verification, including conservative roster-assisted truncation fixes. No OCR or database writes.")
     try:
         if context is not None:
             windows = context["windows"]
@@ -343,7 +371,7 @@ def render_verification(username, token, context=None, key="verify"):
             st.caption(f"Current OCR results: {len(windows)} windows · {season} · {event or 'Missing event code'}")
             st.write(url or "Missing YouTube URL")
         else:
-            upload = st.file_uploader("Upload V3 windows.json", type=["json"], key=key + "_file")
+            upload = st.file_uploader("Upload match windows.json", type=["json"], key=key + "_file")
             if upload is None:
                 return
             windows = load_rows(upload, {"match_number", "match_phase", "eligible_for_verification"})
@@ -365,7 +393,7 @@ def render_verification(username, token, context=None, key="verify"):
             windows = [{**row, "youtube_link": row.get("youtube_link") or f"{base}{sep}t={int(row.get('estimated_start_seconds') or row.get('first_seen_seconds') or 0)}s"} for row in windows]
         source_windows = windows
         windows = review_windows(source_windows, season, event, url, key)
-        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v1")).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v4")).encode()).hexdigest()
     except (ValueError, TypeError, KeyError) as exc:
         st.error(f"Invalid verification input: {exc}")
         return
@@ -375,9 +403,10 @@ def render_verification(username, token, context=None, key="verify"):
         try:
             v = video_id(url)
             with st.spinner("Retrieving official FIRST results..."):
-                official = fetch_official_matches(season, event, username, token)
+                has_qual = any(row.get("match_phase") == "qualification" for row in windows)
+                official = [] if not has_qual else fetch_official_matches(season, event, username, token)
                 st.session_state[key + "_official"] = ((int(season), event, url), official)
-                report = verify_windows(windows, official, season, event, v)
+                report = verify_with_first(windows, official, season, event, v, username, token)
             st.session_state[report_key] = (identity, report)
         except Exception as exc:
             st.error(f"Verification failed: {exc}")
@@ -385,14 +414,39 @@ def render_verification(username, token, context=None, key="verify"):
     if saved and saved[0] == identity:
         report = saved[1]
         counts = Counter(r["verification_status"] for r in report)
-        for col, status in zip(st.columns(4), ("verified", "ocr_validated", "review", "excluded")):
-            col.metric(status.replace("_", " ").title(), counts[status])
-        st.dataframe(pd.DataFrame([{"row": i+1, "match": r.get("match_number"), "phase": r.get("match_phase"), "status": r.get("verification_status"), "reason": r.get("verification_reason"), "official teams": r.get("official_teams")} for i,r in enumerate(report) if r.get("verification_status") not in ("verified", "ocr_validated")]), use_container_width=True)
+        for col, label, count in zip(st.columns(5),
+                                     ("Verified", "OCR validated", "Review", "Excluded", "Duplicates ignored"),
+                                     (counts["verified"], counts["ocr_validated"], counts["review"] + counts["suspected_invalid"],
+                                      counts["excluded"], counts["duplicate"])):
+            col.metric(label, count)
+        issues = [{"row": i+1, "match": r.get("match_number"), "phase": r.get("match_phase"),
+                   "status": r.get("verification_status"), "reason": r.get("verification_reason"),
+                   "official teams": r.get("official_teams")} for i,r in enumerate(report)
+                  if r.get("verification_status") not in ("verified", "ocr_validated", "duplicate")]
+        if issues:
+            st.dataframe(pd.DataFrame(issues), use_container_width=True)
+        if counts["duplicate"]:
+            with st.expander(f"Ignored duplicate windows ({counts['duplicate']})", expanded=False):
+                st.caption("Already covered by a verified recording. These rows are not published or counted as review.")
+                st.dataframe(pd.DataFrame([{"row": i+1, "phase": r.get("match_phase"),
+                                           "match": r.get("match_number"), "kept row": r.get("duplicate_of_row"),
+                                           "reason": r.get("verification_reason")}
+                                          for i, r in enumerate(report) if r.get("verification_status") == "duplicate"]),
+                             use_container_width=True)
+        corrected = [{"row": i+1, "phase": r.get("match_phase"), "match": r.get("match_number"),
+                      "status": r.get("verification_status"),
+                      "original OCR": audit["original_ocr_teams"], "corrected teams": r["team_numbers_seen"],
+                      "corrections": ", ".join(f"{v['ocr']} → {v['official']} ({v['votes']}/{audit['frames_seen']} frames)" for v in audit["replacements"])}
+                     for i, r in enumerate(report) if r.get("verification_status") in ("verified", "ocr_validated")
+                     and (audit := r.get("truncation_correction"))]
+        if corrected:
+            st.subheader(f"Roster-assisted truncation corrections ({len(corrected)})")
+            st.dataframe(pd.DataFrame(corrected), use_container_width=True)
         review_windows(source_windows, season, event, url, key, report=report)
         st.caption("After applying a correction, press Verify against FIRST again to refresh the results.")
         st.download_button("Download verification report", json.dumps(report, indent=2),
                            file_name="verification_report.json", mime="application/json", key=key + "_download")
-        st.caption("Verified means official qualification match identity and team set agree. OCR validated means playoff gameplay evidence passed without official match verification. Neither independently verifies video provenance or timestamp accuracy.")
+        st.caption("Verified means official qualification or finals identity and team set agree. Archived OCR-validated playoffs also require an official match and team set. Roster-assisted fixes retain original OCR evidence in the report. Neither independently verifies video provenance or timestamp accuracy.")
         render_publication(report, season, event, url, key, context.get("job_id") if context else None, context.get("queue_job") if context else None)
 
 
