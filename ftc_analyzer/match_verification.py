@@ -119,7 +119,8 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
             window["team_numbers_seen"] = previous.get("original_ocr_teams") if isinstance(previous, dict) else None
         row = dict(window)
         # Never retain publication routing from imported/unverified metadata.
-        for field in ("target_event_code", "official_match_number", "first_series", "validation_method", "duplicate_of_row"):
+        for field in ("target_event_code", "official_match_number", "first_series", "validation_method",
+                      "duplicate_of_row", "duplicate_original_status", "duplicate_original_reason"):
             row.pop(field, None)
         row.update(season_year=int(season), event_code=event_code.upper(),
                    verification_status="excluded", verification_reason="Not eligible",
@@ -201,44 +202,128 @@ def verify_windows(windows, official, season, event_code, expected_video_id, *, 
                        youtube_video_id=v, youtube_link=f"https://www.youtube.com/watch?v={v}&t={start}s")
         except (ValueError, TypeError, KeyError) as exc:
             row["verification_reason"] = str(exc)
-    # Only validated occurrences can establish a canonical recording.
-    groups = defaultdict(list)
-    def signature(row):
+    mark_duplicate_occurrences(report, windows, season, event_code, expected_video_id)
+    return report
+
+
+# Match the publication RPC's existing-occurrence tolerance. A match identity
+# alone is not enough: a replay or another stream can be a distinct recording.
+DUPLICATE_START_TOLERANCE = 15
+
+
+def mark_duplicate_occurrences(report, sources, season, event, expected_video):
+    """Ignore redundant OCR windows only after an accepted occurrence exists.
+
+    Use original source metadata (review rows intentionally have no published
+    video ID). Keep independent starts and ambiguous cases, and preserve all
+    original evidence and the previous reason in the report.
+    """
+    accepted = {"verified", "ocr_validated"}
+
+    def optional_integer(value):
         try:
-            teams = tuple(sorted(integer(t) for t in row["team_numbers_seen"]))
-            if len(teams) != 4 or len(set(teams)) != 4 or min(teams) <= 0:
+            return integer(value)
+        except (ValueError, TypeError):
+            return None
+
+    def source_key(source, row):
+        try:
+            v = video_id(source.get("youtube_link"))
+            if (v != expected_video or source.get("youtube_video_id") not in (None, v)
+                    or source.get("season_year", int(season)) != int(season)
+                    or str(source.get("event_code", event)).upper() != event.upper()):
                 return None
-            v = video_id(row.get("youtube_link"))
-            if v != expected_video_id or row.get("youtube_video_id", v) != v:
+            p, n = phase(row.get("match_phase")), integer(row["match_number"])
+            if p not in ("qualification", "playoff", "finals") or n <= 0:
                 return None
-            if row.get("season_year") != int(season) or str(row.get("event_code", event_code)).upper() != event_code.upper():
-                return None
-            return (v, phase(row.get("match_phase")), integer(row["match_number"]),
-                    integer(row["estimated_start_seconds"]), teams)
+            return (v, p, n)
         except (ValueError, TypeError, KeyError):
             return None
 
-    keys = [signature(row) for row in report]
+    def team_set(row, field="team_numbers_seen"):
+        try:
+            teams = tuple(sorted(integer(t) for t in row[field]))
+            return teams if len(teams) == len(set(teams)) == 4 and min(teams) > 0 else None
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def first_verified(row):
+        teams = team_set(row)
+        return (teams is not None and teams == team_set(row, "official_teams")
+                and (row["verification_status"] == "verified"
+                     or row.get("validation_method") == "first_playoff"))
+
+    def mark_duplicate(i, canonical, reason):
+        row = report[i]
+        row.update(duplicate_original_status=row["verification_status"],
+                   duplicate_original_reason=row["verification_reason"],
+                   verification_status="duplicate",
+                   verification_reason=f"{reason} (row {canonical + 1})",
+                   duplicate_of_row=canonical + 1)
+
+    keys = [source_key(source, row) for source, row in zip(sources, report)]
+    starts = [optional_integer(r.get("estimated_start_seconds")) for r in report]
+    teams = [team_set(r) for r in report]
+    def near_start(i, j):
+        return (starts[i] is not None and starts[j] is not None
+                and abs(starts[i] - starts[j]) <= DUPLICATE_START_TOLERANCE)
+
+    # Prefer manual confirmation and stronger verified evidence to an OCR-only
+    # occurrence. Keep exactly one canonical row per nearby start and roster.
+    groups = defaultdict(list)
     for i, row in enumerate(report):
-        if keys[i] is not None and row["verification_status"] in ("verified", "ocr_validated"):
-            groups[keys[i]].append(i)
-    for key, indices in groups.items():
-        canonical = next((i for i in indices if report[i].get("manual_correction")), indices[0])
-        for i, row in enumerate(report):
-            if i != canonical and keys[i] == key:
-                row.update(verification_status="duplicate",
-                           verification_reason=f"Same match, teams and timestamp as row {canonical + 1}",
-                           duplicate_of_row=canonical + 1)
-        if len(indices) > 1:
-            for i in range(indices[0] + 1, indices[-1]):
-                row = report[i]
-                other = keys[i]
-                if (other is not None and other[:4] == key[:4] and other != key
-                        and row["verification_status"] == "review"
-                        and not row.get("manual_correction")):
-                    row.update(verification_status="suspected_invalid",
-                               verification_reason="Conflicting OCR teams between identical validated occurrences")
-    return report
+        if (keys[i] is not None and starts[i] is not None and teams[i] is not None
+                and row["verification_status"] in accepted):
+            groups[keys[i], teams[i]].append(i)
+
+    def quality(i):
+        row = report[i]
+        return (not bool(row.get("manual_correction")), not first_verified(row),
+                bool(row.get("truncation_correction")),
+                -(optional_integer(row.get("frames_seen")) or 0),
+                -(optional_integer(row.get("start_estimate_samples")) or 0), i)
+
+    canonical_rows = []
+    for indices in groups.values():
+        retained = []
+        for i in sorted(indices, key=quality):
+            matches = [j for j in retained if near_start(i, j)]
+            if matches:
+                canonical = min(matches, key=lambda j: (abs(starts[i] - starts[j]), quality(j)))
+                mark_duplicate(i, canonical, "Same match, teams and nearby start as verified occurrence")
+            else:
+                retained.append(i)
+                canonical_rows.append(i)
+
+    # A FIRST-confirmed recording can also establish that a nearby OCR error
+    # is a redundant observation, even if the OCR team set or label is wrong.
+    # Never suppress a separate played occurrence or an explicit manual edit.
+    for i, row in enumerate(report):
+        if (keys[i] is None or row["verification_status"] not in ("review", "excluded")
+                or row.get("manual_correction") or row.get("first_assisted_correction")):
+            continue
+        matches = []
+        for j in canonical_rows:
+            if keys[i][:2] != keys[j][:2]:
+                continue
+            same_identity = keys[i] == keys[j]
+            same_teams = teams[i] is not None and teams[i] == teams[j]
+            if near_start(i, j):
+                if same_identity and same_teams:
+                    matches.append(j)
+                elif first_verified(report[j]) and (same_identity or same_teams):
+                    matches.append(j)
+            elif (starts[i] is None and same_identity and same_teams
+                  and first_verified(report[j]) and row.get("countdown_progression") is not True):
+                # A timerless scoreboard fragment contained inside the verified
+                # observation's time window is not a second played match.
+                first, last = (optional_integer(row.get(k)) for k in ("first_seen_seconds", "last_seen_seconds"))
+                anchor_first, anchor_last = (optional_integer(report[j].get(k)) for k in ("first_seen_seconds", "last_seen_seconds"))
+                if (None not in (first, last, anchor_first, anchor_last)
+                        and anchor_first <= first <= last <= anchor_last):
+                    matches.append(j)
+        if len(matches) == 1:
+            mark_duplicate(i, matches[0], "Redundant OCR observation of an already verified recording")
 
 
 def verify_with_first(windows, official, season, event, video, username, token):

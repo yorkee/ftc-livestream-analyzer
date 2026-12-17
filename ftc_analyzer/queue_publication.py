@@ -18,6 +18,7 @@ def publication_summary(report, result, deferred=()):
         "publication_status": "partially_published" if unresolved or deferred else "published",
         "verification_counts": dict(counts),
         "verification_review_count": unresolved,
+        "duplicate_ignored_count": counts["duplicate"],
         "database_review_count": sum(r["action"] == "review" for r in deferred),
         "database_deferred_count": len(deferred),
         "insert_count": result.get("insert_count", 0),

@@ -18,7 +18,9 @@ def render_publication():
         return
     identity = hashlib.sha256(upload.getvalue()).hexdigest()
     st.write({k: v for k, v in payload.items() if k != "p_windows"})
-    st.write(f"Eligible: {len(payload['p_windows'])}; excluded/review: {len(report)-len(payload['p_windows'])}")
+    duplicates = sum(r.get("verification_status") == "duplicate" for r in report)
+    st.write(f"Eligible: {len(payload['p_windows'])}; duplicates ignored: {duplicates}; "
+             f"excluded/review: {len(report)-len(payload['p_windows'])-duplicates}")
     if st.button("Preview publication"):
         st.session_state.pop("publication_preview", None)
         st.session_state.pop("publication_result", None)

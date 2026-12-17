@@ -176,3 +176,21 @@ numbering simulated, not authenticated). Eleven qualifications and four
 playoffs recover safely, with 34 accepted windows and five review windows.
 Duplicate occurrences are still suppressed. Both parent finals remain verified. No SQL migration
 is required for this analyzer change.
+
+### Ignore confirmed duplicate recordings
+
+Verification keeps the strongest accepted recording for the same video, phase,
+match, roster and start time (within 15 seconds, matching the publication RPC).
+An already FIRST-verified recording also resolves redundant nearby OCR
+observations with a conflicting team set or a wrong match number when the
+same occurrence is established. Timerless exact-team fragments contained in
+the verified observation window are ignored as well. A genuinely different
+start, a different video, a different phase, and ambiguous or manually
+corrected review rows are not silently discarded.
+
+Duplicates are retained in the downloadable report with the canonical row
+number and original status/reason; they are hidden from the actionable review
+table by default, never submitted for publication, and do not keep a queue
+job in partial-review status. The UI provides a separate collapsed duplicate
+audit. Previously published occurrences remain idempotent through the
+existing database preview/skip mechanism. No database migration is needed.

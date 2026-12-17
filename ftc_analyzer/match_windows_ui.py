@@ -157,7 +157,7 @@ def review_windows(windows, season, event, url, key, report=None):
         if official and official[0] == (int(season), event, url):
             suggestions = suggest_corrections(rows, official[1], season, event, video_id(url))
             if report is not None:
-                suggestions = [item for item in suggestions if report[item["row"]].get("verification_status") not in ("verified", "ocr_validated")]
+                suggestions = [item for item in suggestions if report[item["row"]].get("verification_status") not in ("verified", "ocr_validated", "duplicate")]
             if suggestions:
                 st.write("FIRST-assisted identity corrections")
                 st.dataframe(pd.DataFrame([{**item, "row": item["row"] + 1} for item in suggestions]), use_container_width=True)
@@ -188,6 +188,10 @@ def review_windows(windows, season, event, url, key, report=None):
             table["target_event"] = [r.get("target_event_code") or r.get("event_code") for r in report]
             table["official_teams"] = [", ".join(map(str, r.get("official_teams") or [])) for r in report]
             table = table[["phase", "match", "target_event", "status", "reason", "teams", "official_teams", "start_seconds", "classification", "corrected", "first_seen", "youtube_link"]]
+            # Preserve original row indexes for editing but hide ignored duplicate rows.
+            table = table[table["status"] != "duplicate"]
+            table_revision += "_" + hashlib.sha256(json.dumps(
+                [r.get("verification_status") for r in report]).encode()).hexdigest()[:8]
         table.insert(0, "Edit", False)
         edited_table = st.data_editor(table, use_container_width=True, height=480,
             key=prefix+("_verified" if report is not None else "")+"_table_"+table_revision, hide_index=True,
@@ -269,7 +273,9 @@ def render_publication(report, season, event, url, key, job_id=None, queue_job=N
     from ftc_analyzer.publication import select_publication_subset, validate_publication_counts
     st.subheader("Publish to Supabase")
     eligible = [r for r in report if r.get("verification_status") in ("verified", "ocr_validated")]
-    st.caption(f"{len(eligible)} eligible recordings; {len(report)-len(eligible)} excluded or requiring verification review.")
+    duplicates = sum(r.get("verification_status") == "duplicate" for r in report)
+    st.caption(f"{len(eligible)} eligible recordings; {duplicates} duplicates ignored; "
+               f"{len(report)-len(eligible)-duplicates} excluded or requiring verification review.")
     endpoint = os.environ.get("SUPABASE_URL", "").rstrip("/")
     secret = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
     if not endpoint or not secret:
@@ -387,7 +393,7 @@ def render_verification(username, token, context=None, key="verify"):
             windows = [{**row, "youtube_link": row.get("youtube_link") or f"{base}{sep}t={int(row.get('estimated_start_seconds') or row.get('first_seen_seconds') or 0)}s"} for row in windows]
         source_windows = windows
         windows = review_windows(source_windows, season, event, url, key)
-        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v3")).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps(windows, sort_keys=True).encode() + repr((season,event,url,username,"manual_review_v4")).encode()).hexdigest()
     except (ValueError, TypeError, KeyError) as exc:
         st.error(f"Invalid verification input: {exc}")
         return
@@ -408,14 +414,31 @@ def render_verification(username, token, context=None, key="verify"):
     if saved and saved[0] == identity:
         report = saved[1]
         counts = Counter(r["verification_status"] for r in report)
-        for col, status in zip(st.columns(4), ("verified", "ocr_validated", "review", "excluded")):
-            col.metric(status.replace("_", " ").title(), counts[status])
-        st.dataframe(pd.DataFrame([{"row": i+1, "match": r.get("match_number"), "phase": r.get("match_phase"), "status": r.get("verification_status"), "reason": r.get("verification_reason"), "official teams": r.get("official_teams")} for i,r in enumerate(report) if r.get("verification_status") not in ("verified", "ocr_validated")]), use_container_width=True)
+        for col, label, count in zip(st.columns(5),
+                                     ("Verified", "OCR validated", "Review", "Excluded", "Duplicates ignored"),
+                                     (counts["verified"], counts["ocr_validated"], counts["review"] + counts["suspected_invalid"],
+                                      counts["excluded"], counts["duplicate"])):
+            col.metric(label, count)
+        issues = [{"row": i+1, "match": r.get("match_number"), "phase": r.get("match_phase"),
+                   "status": r.get("verification_status"), "reason": r.get("verification_reason"),
+                   "official teams": r.get("official_teams")} for i,r in enumerate(report)
+                  if r.get("verification_status") not in ("verified", "ocr_validated", "duplicate")]
+        if issues:
+            st.dataframe(pd.DataFrame(issues), use_container_width=True)
+        if counts["duplicate"]:
+            with st.expander(f"Ignored duplicate windows ({counts['duplicate']})", expanded=False):
+                st.caption("Already covered by a verified recording. These rows are not published or counted as review.")
+                st.dataframe(pd.DataFrame([{"row": i+1, "phase": r.get("match_phase"),
+                                           "match": r.get("match_number"), "kept row": r.get("duplicate_of_row"),
+                                           "reason": r.get("verification_reason")}
+                                          for i, r in enumerate(report) if r.get("verification_status") == "duplicate"]),
+                             use_container_width=True)
         corrected = [{"row": i+1, "phase": r.get("match_phase"), "match": r.get("match_number"),
                       "status": r.get("verification_status"),
                       "original OCR": audit["original_ocr_teams"], "corrected teams": r["team_numbers_seen"],
                       "corrections": ", ".join(f"{v['ocr']} → {v['official']} ({v['votes']}/{audit['frames_seen']} frames)" for v in audit["replacements"])}
-                     for i, r in enumerate(report) if (audit := r.get("truncation_correction"))]
+                     for i, r in enumerate(report) if r.get("verification_status") in ("verified", "ocr_validated")
+                     and (audit := r.get("truncation_correction"))]
         if corrected:
             st.subheader(f"Roster-assisted truncation corrections ({len(corrected)})")
             st.dataframe(pd.DataFrame(corrected), use_container_width=True)

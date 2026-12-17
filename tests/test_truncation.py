@@ -160,6 +160,8 @@ class TruncationTests(unittest.TestCase):
                          [("playoff",n) for n in (1,3,5,9)])
         self.assertEqual(sum(r["verification_status"] in ("verified","ocr_validated") for r in report),34)
         self.assertEqual(sum(r["verification_status"] == "review" for r in report),5)
+        self.assertEqual(sum(r["verification_status"] == "duplicate" for r in report),2)
+        self.assertEqual([r["duplicate_of_row"] for r in report if r["verification_status"] == "duplicate"], [31,31])
         self.assertEqual([r["match_number"] for r in report if r["match_phase"] == "finals" and
                           r["verification_status"] == "verified"],[1,2])
         for before, after in zip(rows, report):
